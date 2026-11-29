@@ -4,6 +4,7 @@
 #include "imgui_impl_glfw.h"
 #include "imgui_impl_opengl3.h"
 #include <GLFW/glfw3.h>
+#include "touch_gestures.h"
 #include <chrono>
 #include <cstring>
 #include <string>
@@ -20,6 +21,15 @@ static void onDrop(GLFWwindow* w, int count, const char** paths) {
     if (project) { appOpenProjectPath(p.c_str()); return; }
     double x = 0, y = 0; glfwGetCursorPos(w, &x, &y);
     appQueueFileDrop(p.c_str(), (int)x, (int)y);
+}
+// TOUCHPAD -> the virtual controller (touch_gestures.h): two-finger scroll = the scroll callback,
+// pinch = Ctrl + scroll (macOS and most Linux desktops send pinch-to-zoom that way). Installed BEFORE
+// ImGui's backend, which chains to it; while the controller has the focus ImGui gets no scroll.
+static void onScroll(GLFWwindow* w, double dx, double dy) {
+    const bool ctrl = glfwGetKey(w, GLFW_KEY_LEFT_CONTROL) == GLFW_PRESS || glfwGetKey(w, GLFW_KEY_RIGHT_CONTROL) == GLFW_PRESS ||
+                      glfwGetKey(w, GLFW_KEY_LEFT_SUPER) == GLFW_PRESS;
+    if (ctrl) gesture::addZoom(dy * 0.1);
+    else gesture::addScroll(dx, dy);
 }
 static void onClose(GLFWwindow* w) { glfwSetWindowShouldClose(w, GLFW_FALSE); appRequestClose(); }   // the app asks "save changes?" first
 
@@ -39,6 +49,7 @@ int main(int argc, char** argv) {
     glfwMakeContextCurrent(win);
     glfwSwapInterval(1);
     glfwSetDropCallback(win, onDrop);
+    glfwSetScrollCallback(win, onScroll);   // before ImGui_ImplGlfw_InitForOpenGL: ImGui chains to it
     glfwSetWindowCloseCallback(win, onClose);
 
     float dpi = 1.f;

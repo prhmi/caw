@@ -35,6 +35,10 @@ public:
     bool numberLocal(const std::string& receiver, float value, std::string& error);
     bool bangLocal(const std::string& receiver, std::string& error);
     bool noteOn(int channel, int pitch, int velocity, std::string& error);
+    // CONTROL BUS IN (ctrl_bus.h): one MIDI message -> [notein] [ctlin] [bendin] [pgmin] [touchin]
+    // [polytouchin]; an ASCII key -> [r caw-key] (code on press) and [r caw-keyup] (code on release).
+    void midiIn(int status, int d1, int d2) noexcept;
+    void keyIn(int code, bool down) noexcept;
     bool openBridge(const std::string& bridgePath, std::string& error);   // CAW cables: see pd_backend.cpp
     bool bindOutputs(const std::vector<pd_control_syntax::Output>& outputs,std::string& error);
     // Live coding: load the (re-saved or different) patch into the SAME running
@@ -93,6 +97,21 @@ private:
     using Unbind = void (*)(void*);
     using SetFloatHook = void (*)(void (*)(const char*,float));
     using SetPrintHook = void (*)(void (*)(const char*));
+    // ENGINE MIDI (engine_midi.h): libpd's MIDI-out hooks - [noteout] [ctlout] [bendout] [pgmout]
+    // [touchout] [polytouchout] reach the VST tracks. libpd channels are 0-based (port*16 + ch).
+    using SetHook3 = void (*)(void (*)(int,int,int));
+    using SetHook2 = void (*)(void (*)(int,int));
+    SetHook3 setNoteOutHook_=nullptr, setCtlOutHook_=nullptr, setPolyOutHook_=nullptr;
+    SetHook2 setBendOutHook_=nullptr, setPgmOutHook_=nullptr, setTouchOutHook_=nullptr;
+    using In3 = int (*)(int,int,int);
+    using In2 = int (*)(int,int);
+    In3 ccIn_=nullptr, polyIn_=nullptr; In2 bendIn_=nullptr, pgmIn_=nullptr, touchIn_=nullptr;
+    static void noteOutHook(int ch,int pitch,int vel);
+    static void ctlOutHook(int ch,int cc,int val);
+    static void polyOutHook(int ch,int pitch,int val);
+    static void bendOutHook(int ch,int val);
+    static void pgmOutHook(int ch,int val);
+    static void touchOutHook(int ch,int val);
     Init init_ = nullptr; BlockSize blockSize_ = nullptr; InitAudio initAudio_ = nullptr;
     Open open_ = nullptr; Close close_ = nullptr; Process process_ = nullptr;
     DollarZero dollarZeroFn_ = nullptr;

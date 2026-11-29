@@ -75,7 +75,10 @@ inline std::mutex& slotsMutex() { static std::mutex m; return m; }
 inline std::map<int, bool>& routeWindows() { static std::map<int, bool> w; return w; }
 inline void openRouteWindow(int trackId) { routeWindows()[trackId] = true; }
 inline std::string vstRouteTemplate() {
-    return "out1 = in1\n"
+    return "# MIDI from Csound / PD / SC (midiout, [noteout], ~cawmidi):\n"
+           "#   midi = all   |   midi = 2   |   midi = 1, 3   |   midi = off\n"
+           "#   p1 = cc20    (CC 20 moves P1)\n"
+           "out1 = in1\n"
            "out2 = in2\n"
            "out3 = in3\n"
            "out4 = in4\n"
@@ -386,6 +389,7 @@ inline std::function<void(int, const std::vector<int>&)> pushVstPickRefresh;   /
 inline std::function<void(int, int, int, double)> pushVstParamLive;   // (trackId, stage, parameter index, value) EVERY editor knob, live
 inline std::function<void(int, int)> pushVstOutModeLive;         // (trackId, 0 = master replace, 1 = mix) AUDIO OUTPUT switched live
 inline std::function<void(int, int)> pushVstOutWideLive;         // (trackId, 0 = stereo, 1 = as source) OUTPUT WIDTH switched live
+inline std::function<void()> pushEngineMidi;                     // the routing text changed: rebuild the engine-MIDI table (engine_midi.h)
 inline std::function<void()> pushVstWiring;                      // an input mode / name changed: re-resolve the routing in the running VST engine now
 inline std::function<void(int)> notifyPluginLoaded;              // a .vst3 finished loading into the editor: the engine may apply it now
 
@@ -1466,6 +1470,7 @@ inline void drawWindows(Project& proj) {
                 t.vstRouteCode = std::string(buf.data());
                 if (pushVstWiring) pushVstWiring();                                     // the engines take the new map on the next block
                 if (pushVstOutWideLive) pushVstOutWideLive(t.id, t.vstTrackChannels());  // the meters follow the routed outputs
+                if (pushEngineMidi) pushEngineMidi();                                    // "midi =" / "p1 = cc20" lines: engine MIDI routing
             }
             if (edited) ImGui::TextColored(ImVec4(1.f, .62f, .25f, 1.f), "Edited - press Run (or Ctrl+Enter) to apply.");
             bool act = false;

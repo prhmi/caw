@@ -71,6 +71,9 @@ struct ScoreRenderOptions {
 bool buildScorePages(const Project& project, const std::string& fallbackTitle, const ScoreRenderOptions& options,
                      std::vector<ScorePage>& pages, std::string& error);
 std::string scorePageToSvg(const ScorePage& page);
+// The overview page's time axis (Score > Live): x = left + t * (right - left) / end, in page units.
+struct ScoreTimeAxis { double left = 200, right = 1450, end = 1; };
+ScoreTimeAxis scoreOverviewAxis(const Project& project);
 
 // Writes the pages as SVG files (+ one .html with all pages inside, to view and print as PDF, for the full score).
 // basePath: path without extension. `files`: written files, the first one is what to open.

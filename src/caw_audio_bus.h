@@ -25,6 +25,7 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include "patch_activity.h"
 
 namespace cawbus {
 // One bus: a lock-free accumulate-then-publish double buffer. Writers ADD into the open block of the
@@ -75,6 +76,8 @@ struct Port {
     std::uint64_t pos = 0;
     int slot = -1;           // writer slot in Bus::wpos
     bool registered = false;
+    std::shared_ptr<patchact::Slot> act;   // Map score > Live: this bus's activity
+    std::string actName;
     void rename(const std::string& n) { if (n != busName) { release(); busName = n; b.reset(); registered = false; } }
     void release() {
         if (b && slot >= 0) b->wpos[(size_t)slot].store(0, std::memory_order_release);
@@ -105,6 +108,8 @@ struct Port {
 // ADD `frames` stereo frames (interleaved L R) into the bus at this writer's position.
 inline void write(Port& p, const float* lr, size_t frames) {
     if (!lr || frames == 0 || !p.ensure(true)) return;
+    if (!p.act || p.actName != p.busName) { p.act = patchact::slot(0, p.busName); p.actName = p.busName; }   // first use / a renamed port only
+    patchact::audio(*p.act, lr, frames);
     Bus& b = *p.b;
     for (size_t i = 0; i < frames; ++i) {
         const size_t slot = (size_t)((p.pos + i) % Bus::CAP) * Bus::CH;

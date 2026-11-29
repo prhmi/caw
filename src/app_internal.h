@@ -357,6 +357,28 @@ void cutMidiClipAt(int laneIndex, int midiIndex, double t);
 void joinSelectedClips();
 bool timelinePlaying();
 void toggleTimelinePlay();
+void sampleRecordTick();
+void engineMidiRefresh();
+// controller_runtime.cpp: controller tracks (kind 8), MIDI devices, the virtual controller
+void controllerTick();
+int addControllerTrack();
+double controllerLaneValue(const Track& t, const std::string& lane);
+int importMidiFile(const std::string& path, double at);
+bool exportControllerTrack(const Track& t, const std::string& path);
+void controllerLaneMenu(Track& t);
+void drawControllerLane(const Track& t, ImDrawList* dl, float x0, float x1, float y0, float y1, double scrollX, double pps, uint32_t rgb);
+void drawVirtualController();
+void openVirtualController();
+void toggleVirtualController();
+void drawMidiSettings();
+void drawKeyEditor();
+void drawScoreLive();
+void drawConsoleExport();
+void consoleCopy(bool allShown);
+void loadMidiSettings();
+void saveMidiSettings();   // engine_dispatch.cpp: the VST tracks' "midi =" routing -> engine_midi.h
+void openSampleCodec(int clipId);   // ui_sample_codec.cpp: the decode / encode window of a sample clip
+void drawSampleCodecs();   // ui_timeline.cpp: ends a sample-track take when the transport stops
 void seekTimeline(double t);
 // TRACK FREEZE (Cubase-style lock): state in track_freeze.h, definitions in engine_dispatch.cpp.
 bool freezeTrackBegin(int trackIdx);   // starts the render pass (the lock button); false + console message when impossible

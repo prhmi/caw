@@ -33,7 +33,7 @@ bool readString(std::istream& in, std::string& value) {
 namespace {
 void writeProject(std::ostream& out, const Project& p) {
     const CsoundSettings& s = p.cs;
-    out << "CAW_PROJECT 68\n"   // 61: EXPORTRANGE1 (the version constant was missed when the field was added - fixed)
+    out << "CAW_PROJECT 69\n"   // 61: EXPORTRANGE1 (the version constant was missed when the field was added - fixed)
         << s.sr << ' ' << s.ksmps << ' ' << s.nchnls << ' ' << s.nchnlsIn << ' '
         << std::setprecision(17) << s.zdbfs << ' ' << s.a4 << ' ' << s.bufSW << ' ' << s.bufHW << ' '
         << s.outDev << ' ' << s.inDev << ' ' << s.renderFormat << ' ' << s.tail << ' '
@@ -383,6 +383,13 @@ void writeProject(std::ostream& out, const Project& p) {
         for (int st = 1; st < 8; ++st) if (t.vstChain[st - 1].bypass) b |= 1u << st;
         out << b << '\n';
     }
+    // version 69: controller tracks (kind 8): channel, record arm, events (notes / programs / keys)
+    out << "CTRL1\n";
+    for (const Track& t : p.tracks) {
+        out << t.ctrlChannel << ' ' << (t.ctrlRecord ? 1 : 0) << ' ' << t.scoreYSize << ' ' << t.ctrlEvents.size() << '\n';
+        for (const Track::CtrlEvent& e : t.ctrlEvents)
+            out << std::setprecision(17) << e.t << ' ' << e.type << ' ' << e.ch << ' ' << e.a << ' ' << e.b << ' ' << e.dur << '\n';
+    }
 }
 
 bool readMidiNote(std::istream& in, MidiNote& note) {
@@ -472,7 +479,7 @@ bool readProject(std::istream& in, Project& project, std::string& error) {
     Project candidate;
     std::string magic;
     int version = 0;
-    if (!(in >> magic >> version) || magic != "CAW_PROJECT" || (version < 1 || version > 68)) {
+    if (!(in >> magic >> version) || magic != "CAW_PROJECT" || (version < 1 || version > 69)) {
         error = "This is not a supported CAW project file.";
         return false;
     }
@@ -785,7 +792,7 @@ bool readProject(std::istream& in, Project& project, std::string& error) {
         for (Track& t : candidate.tracks) {
             size_t markCount = 0, shapeCount = 0;
             if (!(in >> t.kind >> t.lang >> t.autoMin >> t.autoMax >> markCount >> shapeCount) || markCount > 100000 || shapeCount > 10000) { error = "A track's kind is invalid."; return false; }
-            t.kind = std::min(7, std::max(0, t.kind)); // 5/6: SuperCollider / Pure Data tracks, 7: sample track
+            t.kind = std::min(8, std::max(0, t.kind)); // 5/6: SuperCollider / Pure Data tracks, 7: sample track, 8: controller track
             t.lang = 0;
             if (!(t.autoMax > t.autoMin)) t.autoMax = t.autoMin + 1.0;
             for (size_t i = 0; i < markCount; ++i) {
@@ -1422,6 +1429,19 @@ bool readProject(std::istream& in, Project& project, std::string& error) {
             if (!(in >> b)) { error = "A VST bypass setting is invalid."; return false; }
             track.vstBypass0 = (b & 1u) != 0;
             for (int st = 1; st < 8; ++st) track.vstChain[st - 1].bypass = (b >> st) & 1u;
+        }
+    }
+    if (version >= 69) {
+        std::string marker;
+        if (!(in >> marker) || marker != "CTRL1") { error = "The controller track block is invalid."; return false; }
+        for (Track& track : candidate.tracks) {
+            int rec = 0; size_t n = 0;
+            if (!(in >> track.ctrlChannel >> rec >> track.scoreYSize >> n) || n > 4000000) { error = "A controller track is invalid."; return false; }
+            track.scoreYSize = std::min(400, std::max(50, track.scoreYSize));
+            track.ctrlChannel = std::min(15, std::max(0, track.ctrlChannel)); track.ctrlRecord = rec != 0;
+            track.ctrlEvents.resize(n);
+            for (Track::CtrlEvent& e : track.ctrlEvents)
+                if (!(in >> e.t >> e.type >> e.ch >> e.a >> e.b >> e.dur) || !std::isfinite(e.t) || !std::isfinite(e.dur)) { error = "A controller event is invalid."; return false; }
         }
     }
     for (Track& track : candidate.tracks)   // older projects: Out stereo -> 2 channels, Out source -> 4 (change it in the panel)

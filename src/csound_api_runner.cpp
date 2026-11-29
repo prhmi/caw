@@ -9,6 +9,8 @@
 #include "caw_audio_in.h"
 #include "pd_live_ring.h"
 #include "branding.h"
+#include "engine_midi.h"
+#include "ctrl_bus.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -220,6 +222,65 @@ struct CsoundApiRunner::Impl {
     const char* (*firstMessage)(void*) = nullptr;
     void (*popMessage)(void*) = nullptr;
     void (*destroyMessages)(void*) = nullptr;
+    // ENGINE MIDI (engine_midi.h): CAW is Csound's MIDI-out device - midiout / noteondur / outkc ...
+    // write their bytes to the callback, which hands them to the VST tracks. All optional.
+    void (*setHostMidi)(void*, int) = nullptr;
+    void (*setMidiOutOpen)(void*, int (*)(void*, void**, const char*)) = nullptr;
+    void (*setMidiWrite)(void*, int (*)(void*, void*, const unsigned char*, int)) = nullptr;
+    void (*setMidiOutClose)(void*, int (*)(void*, void*)) = nullptr;
+    void (*setMidiInOpen)(void*, int (*)(void*, void**, const char*)) = nullptr;
+    void (*setMidiRead)(void*, int (*)(void*, void*, unsigned char*, int)) = nullptr;
+    void (*setMidiInClose)(void*, int (*)(void*, void*)) = nullptr;
+    static int midiOutOpen(void*, void** user, const char*) { if (user) *user = nullptr; return 0; }
+    static int midiWrite(void*, void*, const unsigned char* buf, int n) { if (buf && n > 0) cawmidi::fromEngine(buf, n); return n; }
+    static int midiClose(void*, void*) { return 0; }
+    static int midiInOpen(void*, void** user, const char*) { if (user) *user = nullptr; return 0; }
+    // MIDI IN (controller tracks, MIDI-in device, virtual controller): Csound's MIDI-in opcodes
+    // (massign, notnum, ctrl7, midiin ...) read the ctrl_bus here. ASCII keys are kept for sensekey.
+    static ctrlbus::Reader& midiReader() { static ctrlbus::Reader r; return r; }
+    static std::mutex& keyMutex() { static std::mutex m; return m; }
+    static std::vector<int>& keyQueue() { static std::vector<int> q; return q; }
+    static int midiRead(void*, void*, unsigned char* buf, int n) {
+        int w = 0;
+        midiReader().drain([&](const ctrlbus::Msg& m) {
+            if (m.key) { std::lock_guard<std::mutex> l(keyMutex()); if (keyQueue().size() < 256) keyQueue().push_back(m.down ? m.d1 : (m.d1 | 0x10000)); return; }
+            const int ty = m.status & 0xF0, len = (ty == 0xC0 || ty == 0xD0) ? 2 : 3;
+            if (w + len > n) return;   // full: the rest is dropped (Csound reads every k-cycle, 4096 is plenty)
+            buf[w++] = (unsigned char)m.status; buf[w++] = (unsigned char)m.d1;
+            if (len == 3) buf[w++] = (unsigned char)m.d2;
+        });
+        return w;
+    }
+    // sensekey: Csound asks the host for keys through a keyboard callback (CSOUND_CALLBACK_KBD_EVENT).
+    // The value is the key code; a release is the code | 0x10000 (Csound's convention).
+    int (*registerKbd)(void*, int (*)(void*, void*, unsigned int), void*, unsigned int) = nullptr;
+    static int kbdCallback(void*, void* p, unsigned int type) {
+        if (type != 1 || !p) return 0;   // 1 = CSOUND_CALLBACK_KBD_EVENT
+        std::lock_guard<std::mutex> l(keyMutex());
+        int v = 0;
+        if (!keyQueue().empty()) { v = keyQueue().front(); keyQueue().erase(keyQueue().begin()); }
+        *static_cast<int*>(p) = v;
+        return 0;
+    }
+    int (*setOption)(void*, const char*) = nullptr;
+    void hostMidi(void* cs, const std::string& userOptions) {
+        if (!setHostMidi || !setMidiOutOpen || !setMidiWrite) return;
+        setHostMidi(cs, 1);   // MIDI goes through the callbacks below (no -+rtmidi module is needed)
+        // open the MIDI devices (they are CAW): only when the user typed no -M / -Q of their own
+        if (setOption) {
+            if (userOptions.find("-M") == std::string::npos) setOption(cs, "-M0");
+            if (userOptions.find("-Q") == std::string::npos) setOption(cs, "-Q0");
+        }
+        setMidiOutOpen(cs, &midiOutOpen);
+        setMidiWrite(cs, &midiWrite);
+        if (setMidiOutClose) setMidiOutClose(cs, &midiClose);
+        if (setMidiInOpen) setMidiInOpen(cs, &midiInOpen);
+        if (setMidiRead) setMidiRead(cs, &midiRead);
+        if (setMidiInClose) setMidiInClose(cs, &midiClose);
+        midiReader().started = false;
+        if (registerKbd) registerKbd(cs, &kbdCallback, nullptr, 1);   // sensekey reads CAW's keys
+    }
+    std::string midiUserOptions;   // the CSD's <CsOptions> text: the user's own -M / -Q win
     std::thread worker;
     std::atomic<bool> stopRequested{false}, live{false}, done{true};
     std::atomic<int> commandSerial{0};
@@ -373,6 +434,13 @@ struct CsoundApiRunner::Impl {
         // declares no VST channels): a clip's chnget binds to its channel at compile time.
         vstInChMade.clear();   // new Csound instance: no channels yet
         ensureVstInChannelsNow(cs);
+        if (!offline) {   // CAW is Csound's MIDI in / out (set before the compile; the CSD's own -M / -Q win)
+            std::ifstream csd(std::filesystem::u8path(path), std::ios::binary);
+            std::string text((std::istreambuf_iterator<char>(csd)), std::istreambuf_iterator<char>());
+            const size_t a = text.find("<CsOptions>"), b = text.find("</CsOptions>");
+            midiUserOptions = (a != std::string::npos && b != std::string::npos && b > a) ? text.substr(a, b - a) : std::string();
+            hostMidi(cs, midiUserOptions);
+        }
         // Prevent Csound from opening a second hardware stream. CAW owns I/O.
         if (hostOutput || offline) {
             if (version == 6) hostAudio6(cs, 1, 0);
@@ -905,6 +973,7 @@ struct CsoundApiRunner::Impl {
                         if (pd) pd->deliverHub(hubValues);
                     }
                 }
+                if (pd) pd->deliverCtrl();   // controller tracks / MIDI in / virtual controller -> the PD clips
                 const float gain = masterGain.load(std::memory_order_relaxed);   // used by the offline WAV writer
                 const float hostGain = hostGainExternal.load(std::memory_order_relaxed) ? 1.f : gain;   // the CAW master chain applies the gain on the device buffer
                 if (hostOutput) {
@@ -1127,6 +1196,15 @@ bool CsoundApiRunner::prepare(const std::string& executable, std::string& error)
     d->get(d->spin, "csoundGetSpin");   // optional: the soundcard input (CAW feeds it from the shared capture stream)
     ok = d->get(d->channelPtr, "csoundGetChannelPtr") && ok;
     d->get(d->getTable, "csoundGetTable");   // optional: only the VST tracks need it
+    d->get(d->setHostMidi, "csoundSetHostImplementedMIDIIO");   // optional: engine MIDI out -> VST tracks
+    d->get(d->setMidiOutOpen, "csoundSetExternalMidiOutOpenCallback");
+    d->get(d->setMidiWrite, "csoundSetExternalMidiWriteCallback");
+    d->get(d->setMidiOutClose, "csoundSetExternalMidiOutCloseCallback");
+    d->get(d->setMidiInOpen, "csoundSetExternalMidiInOpenCallback");
+    d->get(d->setMidiRead, "csoundSetExternalMidiReadCallback");
+    d->get(d->setMidiInClose, "csoundSetExternalMidiInCloseCallback");
+    d->get(d->registerKbd, "csoundRegisterKeyboardCallback");   // optional: sensekey
+    d->get(d->setOption, "csoundSetOption");                    // optional: -M0 / -Q0 for CAW's MIDI
     d->compileOrcSym = symbol(d->lib, "csoundCompileOrc");   // optional: live code editing (Csound 6.18 / 7)
     ok = d->get(d->createMessages, "csoundCreateMessageBuffer") && ok;
     ok = d->get(d->messageCount, "csoundGetMessageCnt") && ok;

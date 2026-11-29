@@ -9,6 +9,7 @@
 
 #include "model.h"
 #include "vst_script.h"
+#include "caw_audio_in.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1134,6 +1135,29 @@ public:
             }
             ++vi;
         }
+        // ---- input monitoring (sample-track record arm): the soundcard input plays as THIS track's
+        // signal - track volume, the track's meter, its VSTe effects (the feed) and the master chain -
+        // so a guitar is heard with its whole effect chain while it is recorded.
+        if (const int mt = monitorTrack_.load(std::memory_order_acquire)) {
+            const int inCh = cawin::channels();
+            if (inCh > 0) {
+                monBuf_.resize((size_t)frames * 2);
+                monReader_.read(monBuf_.data(), (size_t)frames, 2, 64);   // 64 frames behind the capture head: the lowest safe lag
+                const float g = trackGainFor(mt) * monitorGain_.load(std::memory_order_relaxed);
+                auto& fb = feedAcc_[mt];
+                if (feedOn && fb.size() < (size_t)frames * 8) fb.resize((size_t)frames * 8, 0.f);
+                float* peaks = trackPeaks_[mt].data();
+                for (int i = 0; i < frames; ++i) {
+                    const float l = monBuf_[(size_t)i * 2] * g;
+                    const float r = (inCh > 1 ? monBuf_[(size_t)i * 2 + 1] : monBuf_[(size_t)i * 2]) * g;   // a mono input (guitar) on both sides
+                    out[(size_t)i * (size_t)channels] += l;
+                    if (channels > 1) out[(size_t)i * (size_t)channels + 1] += r;
+                    if (feedOn) { fb[(size_t)i * 8] += l; fb[(size_t)i * 8 + 1] += r; }
+                    peaks[0] = std::max(peaks[0], std::fabs(l));
+                    peaks[1] = std::max(peaks[1], std::fabs(r));
+                }
+            } else monReader_.started = false;
+        }
         // grains collected during the pass: spawn them now (push_back after the iteration is safe)
         for (const VoiceSpec& g : grainSpawn) {
             if (voices_.size() >= 256) break;   // runaway guard (e.g. every 0.001 with a huge grain count)
@@ -1160,6 +1184,13 @@ public:
 
     // ---- control (UI thread)
     void setOffline(bool o) { offline_.store(o, std::memory_order_release); }   // the offline sample freeze owns the engine clock while set
+    // input monitoring: the soundcard input plays as track `trackId` (0 = off)
+    void setMonitor(int trackId, float gain = 1.f) {
+        monitorGain_.store(std::max(0.f, std::min(4.f, gain)), std::memory_order_relaxed);
+        if (monitorTrack_.load() != trackId) { std::lock_guard<std::mutex> lock(mu_); monReader_.started = false; }
+        monitorTrack_.store(trackId, std::memory_order_release);
+    }
+    int monitorTrack() const { return monitorTrack_.load(std::memory_order_acquire); }
     void clearAll() { std::lock_guard<std::mutex> lock(mu_); voices_.clear(); trackGains_.clear(); }
     // live per-track gain multiplier (track volume automation, updated every tick without restarting voices)
     void setTrackGain(int trackId, float gain) {
@@ -1252,6 +1283,10 @@ private:
     std::vector<Voice> voices_;
     std::map<int, float> trackGains_;
     std::map<int, std::array<float, 8>> trackPeaks_;
+    std::atomic<int> monitorTrack_{0};          // input monitoring target (0 = off)
+    std::atomic<float> monitorGain_{1.f};
+    cawin::Reader monReader_;
+    std::vector<float> monBuf_;
     std::function<void(int, const float*, int, int)> feedFn_;   // per-track handoff (VSTe inputs)
     std::map<int, std::vector<float>> feedAcc_;                 // per-track block accumulators (8-channel stride)
     std::vector<float> feedBuf_;                                // interleaved scratch for the feed callback

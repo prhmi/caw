@@ -122,6 +122,17 @@ endif()
 FetchContent_Declare(portaudio GIT_REPOSITORY https://github.com/PortAudio/portaudio.git GIT_TAG v19.7.0)
 FetchContent_MakeAvailable(portaudio)
 
+# ------------------------------------------------------------------ RtMidi (Settings > MIDI: MIDI in / out devices)
+# Windows MM, macOS CoreMIDI, Linux ALSA (libasound2-dev). CAW_RTMIDI=OFF builds without device MIDI.
+option(CAW_RTMIDI "MIDI in/out devices through RtMidi" ON)
+if(CAW_RTMIDI)
+  # Only the sources are fetched (SOURCE_SUBDIR points at a folder without a CMakeLists.txt), and
+  # RtMidi.cpp is compiled into caw below. RtMidi's own CMake project is NOT added: it creates an
+  # "uninstall" target that clashes with PortAudio's ("add_custom_target cannot create target uninstall").
+  FetchContent_Declare(rtmidi GIT_REPOSITORY https://github.com/thestk/rtmidi.git GIT_TAG 6.0.0 SOURCE_SUBDIR caw-no-cmake)
+  FetchContent_MakeAvailable(rtmidi)
+endif()
+
 # ------------------------------------------------------------------ GLFW (macOS and Linux window; Windows uses Direct3D 11)
 if(NOT WIN32)
   set(GLFW_BUILD_DOCS OFF CACHE BOOL "" FORCE)
@@ -167,7 +178,7 @@ endif()
 # ------------------------------------------------------------------ CAW
 set(CAW_SOURCES
   src/app.cpp src/engine_dispatch.cpp src/ui_panels.cpp src/ui_timeline.cpp src/audio_devices.cpp src/csd_builder.cpp src/csound_api_runner.cpp
-  src/ui_sound_editor.cpp
+  src/ui_sound_editor.cpp src/ui_sample_codec.cpp src/controller_runtime.cpp
   src/platform.cpp src/process_runner.cpp src/project_io.cpp src/score_svg.cpp src/pd_backend.cpp src/svg_raster.cpp
   ${CAW_TEXTEDITOR_DIR}/TextEditor.cpp
   ${imgui_SOURCE_DIR}/imgui.cpp ${imgui_SOURCE_DIR}/imgui_draw.cpp
@@ -271,6 +282,28 @@ if(CAW_VST3)
  target_compile_definitions(caw PRIVATE CAW_VST3=1)
 endif()
 target_include_directories(caw PRIVATE src ${CAW_TEXTEDITOR_DIR} ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends)
+if(CAW_RTMIDI)
+  target_sources(caw PRIVATE ${rtmidi_SOURCE_DIR}/RtMidi.cpp)
+  target_include_directories(caw PRIVATE ${rtmidi_SOURCE_DIR})
+  target_compile_definitions(caw PRIVATE CAW_RTMIDI=1)
+  if(WIN32)
+    target_compile_definitions(caw PRIVATE __WINDOWS_MM__)
+    target_link_libraries(caw PRIVATE winmm)
+  elseif(APPLE)
+    target_compile_definitions(caw PRIVATE __MACOSX_CORE__)
+    target_link_libraries(caw PRIVATE "-framework CoreMIDI" "-framework CoreAudio" "-framework CoreFoundation")
+  else()
+    find_package(ALSA)
+    if(ALSA_FOUND)
+      target_compile_definitions(caw PRIVATE __LINUX_ALSA__)
+      target_include_directories(caw PRIVATE ${ALSA_INCLUDE_DIRS})
+      target_link_libraries(caw PRIVATE ${ALSA_LIBRARIES})
+    else()
+      message(WARNING "ALSA not found (sudo apt install libasound2-dev): MIDI devices are unavailable in this build")
+      target_compile_definitions(caw PRIVATE __RTMIDI_DUMMY__)
+    endif()
+  endif()
+endif()
 if(TARGET portaudio_static)
   target_link_libraries(caw PRIVATE portaudio_static)   # linked into caw.exe: no extra DLL needed
 else()

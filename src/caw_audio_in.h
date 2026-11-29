@@ -28,6 +28,7 @@ struct State {
     std::mutex life;
     std::string device;
     int rate = 0;
+    double latency = 0.0;   // input latency in seconds (PortAudio's report)
 };
 inline State& state() { static State* s = new State; return *s; }
 inline int callback(const void* in, void*, unsigned long frames, const PaStreamCallbackTimeInfo*, PaStreamCallbackFlags, void*) {
@@ -54,7 +55,7 @@ inline bool open(int deviceIndex, int sampleRate, int channels, std::string& err
     const int ch = std::max(1, std::min({kMaxCh, channels, (int)info->maxInputChannels}));
     PaStreamParameters p{};
     p.device = dev; p.channelCount = ch; p.sampleFormat = paFloat32;
-    p.suggestedLatency = info->defaultLowInputLatency;
+    p.suggestedLatency = info->defaultLowInputLatency;   // low latency: the input is also monitored live
     s.channels.store(ch, std::memory_order_release);
     PaError e = Pa_OpenStream(&s.stream, &p, nullptr, sampleRate, 0, paNoFlag, callback, nullptr);
     if (e == paNoError) e = Pa_StartStream(s.stream);
@@ -65,6 +66,7 @@ inline bool open(int deviceIndex, int sampleRate, int channels, std::string& err
         return false;
     }
     s.device = info->name ? info->name : "input"; s.rate = sampleRate;
+    { const PaStreamInfo* si = Pa_GetStreamInfo(s.stream); s.latency = si && si->inputLatency > 0 ? si->inputLatency : p.suggestedLatency; }
     return true;
 }
 inline void close() {

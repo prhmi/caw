@@ -1,0 +1,548 @@
+CAW_PROJECT 69
+48000 32 2 0 1 440 512 2048 -1 -1 0 2 17 0
+9
+portaudio
+6
+csound
+10
+render.wav
+0
+
+0
+
+0
+
+0
+3
+TRACK 1 0 0 76 13148390
+6
+Melody
+0
+
+0
+0
+0
+0
+0
+0 0
+END_TRACK
+TRACK 2 0 0 76 15112778
+6
+EPiano
+0
+
+1
+0.0 24.0 0 201 1 0
+7
+EPiano1
+238
+; Csound reads the controller track's notes (MIDI in) and plays them on the
+; project instrument "EPianoVoice" (Pool > Instrument)
+kSt, kCh, kD1, kD2 midiin
+if kSt == 144 && kD2 > 0 then
+  event "i", "EPianoVoice", 0, 1.6, kD1, kD2
+endif
+
+0
+
+1
+0
+0
+0
+0
+0
+0 0
+END_TRACK
+TRACK 3 0 0 76 5949550
+7
+SubBass
+0
+
+1
+0.0 24.0 0 301 1 0
+8
+SubBass1
+331
+// SuperCollider follows the same controller track: a sub bass two octaves down
+(
+~cawnoteon = { |ch, note, vel|
+    { var e = EnvGen.kr(Env.perc(0.005, 0.9), doneAction: 2);
+      var s = SinOsc.ar((note - 24).midicps) + (LFTri.ar((note - 12).midicps) * 0.15);
+      (s * e * vel / 127 * 0.25) ! 2 }.play(target: ~cawgroup);
+};
+)
+
+0
+
+1
+0
+0
+0
+0
+0
+0 0
+END_TRACK
+SCORE 60 0 0
+23
+One melody, two engines
+11
+CAW example
+0
+
+0 0
+0
+
+0
+
+0 0
+0
+
+0
+
+0 0
+0
+
+0
+
+SCORE2 0 0 1 1 1 0
+0
+
+0 0
+0 0
+0 0 0
+0
+
+0 0
+0 0 0
+0
+
+SCORE3 0
+0 0
+0 0
+SCORE4 0 4 4 0
+0
+
+0
+
+0
+
+0
+
+SCORE6 1
+0
+
+0
+
+0 0
+0
+
+0 0
+0 0 0
+0
+
+0 0
+0 0 0
+SCORE7 0
+0
+0
+0
+TRACKS8
+8 0 0 1 0 0
+0 0 0 1 0 0
+5 0 0 1 0 0
+GRAPH1
+0 0 0
+0 0 0
+0 0 0
+GRAPH2
+0
+0
+0
+GRAPH3
+0
+0
+0
+MARKS2
+0
+0
+0
+MARKS3
+0
+0
+0
+MARKS4
+0
+0
+0
+MARKS5
+0
+0
+0
+MARKS6
+0
+0
+0
+AUTOLINE
+FOLDERS1
+0
+0
+0
+0
+INSERT1
+0
+
+0
+POOL2
+0
+SCORE8 0
+INSTR1
+1
+328
+instr EPianoVoice
+  ; the electric piano voice: the MIDI reader clip starts it (p4 = note, p5 = velocity)
+  iF   = cpsmidinn(p4)
+  iA   = p5 / 127 * 0.2
+  kEnv expseg 0.001, 0.005, 1, 1.4, 0.2, 0.2, 0.001
+  aSig foscili iA * kEnv, iF, 1, 1, 2.2 * kEnv, -1
+  aSig += oscili(iA * 0.4 * kEnv, iF * 2)
+  outch 1, aSig, 2, aSig
+endin
+CLIPUI1
+0
+0
+0
+
+0
+0
+0
+
+0
+0
+
+0
+0
+0
+
+0
+0
+
+ORCHESTRA1
+0
+
+CAWSCORE1
+0
+0
+VST3
+0 2
+0
+
+0
+
+0
+0 2
+0
+
+0
+
+0
+0 2
+0
+
+0
+
+0
+VSTIN2
+0
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+VSTINRX1
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+VSTOUTW1
+0
+0
+0
+VSTCH1
+0
+0 0 0 0 0 0 0 0 
+0
+0 0 0 0 0 0 0 0 
+0
+0 0 0 0 0 0 0 0 
+VSTROUTE1
+0
+
+0
+
+0
+
+VSTCID1
+0
+
+0
+
+0
+
+AUTOSAVE1 0 5
+MASTER1 1
+EXPORT1 2 24 320
+RENDERMODE1 0
+EXPORTRANGE1 0 0
+EXTENS1 0 0 0 0
+UIFONT1 17
+VSTPARAMS1
+0
+0
+0
+FFMPEG1
+0
+
+LOOP1 0 0 0
+AUDIO1
+0
+1
+0
+
+0 1 0 1 0 0
+1
+0
+
+0 1 0 1 0 0
+AUDIOR1
+0
+1
+0 0
+1
+0 0
+VSTSTATE1
+0
+
+0
+
+0
+
+TRACKV1
+1
+1
+1
+MASTERFX1
+0 0
+
+0
+
+0
+
+0
+
+0 0
+
+0
+
+0
+
+0
+
+0 0
+
+0
+
+0
+
+0
+
+0 0
+
+0
+
+0
+
+0
+
+0 0
+
+0
+
+0
+
+0
+
+0 0
+
+0
+
+0
+
+0
+
+0 0
+
+0
+
+0
+
+0
+
+0 0
+
+0
+
+0
+
+0
+
+FREEZE1
+0 0
+
+0 0
+0 0
+
+0 0
+0 0
+
+0 0
+VSTCHANS1
+0
+0
+0
+VSTSYNC1
+0
+0
+0
+VSTBYPASS1
+0
+0
+0
+CTRL1
+0 0 100 36
+0.0 144 0 62 92 0.45
+0.5 144 0 65 70 0.45
+1.0 144 0 69 92 0.45
+1.5 144 0 72 70 0.45
+2.0 144 0 74 92 0.45
+3.0 144 0 72 92 0.45
+3.5 144 0 69 70 0.45
+4.0 144 0 67 92 0.45
+5.0 144 0 65 92 0.45
+5.5 144 0 64 70 0.45
+6.0 144 0 62 92 0.45
+7.0 144 0 57 92 0.45
+8.0 144 0 62 92 0.45
+8.5 144 0 65 70 0.45
+9.0 144 0 69 92 0.45
+9.5 144 0 72 70 0.45
+10.0 144 0 74 92 0.45
+11.0 144 0 72 92 0.45
+11.5 144 0 69 70 0.45
+12.0 144 0 67 92 0.45
+13.0 144 0 65 92 0.45
+13.5 144 0 64 70 0.45
+14.0 144 0 62 92 0.45
+15.0 144 0 57 92 0.45
+16.0 144 0 62 92 0.45
+16.5 144 0 65 70 0.45
+17.0 144 0 69 92 0.45
+17.5 144 0 72 70 0.45
+18.0 144 0 74 92 0.45
+19.0 144 0 72 92 0.45
+19.5 144 0 69 70 0.45
+20.0 144 0 67 92 0.45
+21.0 144 0 65 92 0.45
+21.5 144 0 64 70 0.45
+22.0 144 0 62 92 0.45
+23.0 144 0 57 92 0.45
+0 0 100 0
+0 0 100 0

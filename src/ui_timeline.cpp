@@ -1,4 +1,20 @@
 #include "app_shared.h"
+#include "sample_recorder.h"
+#include "key_commands.h"
+
+// Dragging automation dots: the selected dots may move in time only up to the nearest NOT selected
+// dot on each side (timeline order), so a drag never changes the order of the dots. lane = the
+// points before the drag (sorted by time), sel = the selected indexes. Narrows [lo, hi] (the allowed
+// time shift); a dot may sit at the same time as its neighbour (a vertical step), never behind it.
+static void limitDotShift(const std::vector<AutoPoint>& lane, const std::set<int>& sel, double& lo, double& hi) {
+    const int n = (int)lane.size();
+    for (int idx : sel) {
+        if (idx < 0 || idx >= n) continue;
+        for (int k = idx - 1; k >= 0; --k) if (!sel.count(k)) { lo = std::max(lo, lane[(size_t)k].t - lane[(size_t)idx].t); break; }
+        for (int k = idx + 1; k < n; ++k) if (!sel.count(k)) { hi = std::min(hi, lane[(size_t)k].t - lane[(size_t)idx].t); break; }
+        lo = std::max(lo, -lane[(size_t)idx].t);   // never before 0 s
+    }
+}
 
 // ---- engine identity of a track: one color + a short tag per track type, so the type is readable at a glance
 static uint32_t engineRgb(int kind) {
@@ -11,6 +27,7 @@ static uint32_t engineRgb(int kind) {
         case 5: return 0x5AC86Eu;   // SuperCollider     - green
         case 6: return 0xE15A6Eu;   // Pure Data         - red
         case 7: return 0xE6C846u;   // sample            - yellow
+        case 8: return 0xC8A0E6u;   // controller        - lilac
         default: return 0x8C96AAu;
     }
 }
@@ -24,6 +41,7 @@ static const char* engineTag(int kind) {
         case 5: return "SC";
         case 6: return "PD";
         case 7: return "SMP";
+        case 8: return "CTL";
         default: return "?";
     }
 }
@@ -37,6 +55,7 @@ static const char* engineName(int kind) {
         case 5: return "SuperCollider track";
         case 6: return "Pure Data track";
         case 7: return "Sample (audio file) track";
+        case 8: return "Controller track (MIDI + keys)";
         default: return "Track";
     }
 }
@@ -562,6 +581,12 @@ void drawTrackScoreMenu(Track& t) {
                          "Smart clef\0Treble\0Bass\0No clef\0Treble 8va\0Bass 8vb\0Grand staff\0");
             if (ImGui::IsItemHovered()) helpTip("Smart clef chooses treble or bass to reduce ledger lines. Treble 8va / Bass 8vb shifts the written notes by an octave. Grand staff splits notes between treble and bass staves.");
         }
+    }
+    if (t.kind == 7 || t.kind == 2 || t.kind == 8) {   // sample: its lane height; graph / controller: ALL its lines at once (times each line's own Y)
+        ImGui::SetNextItemWidth(fitWidth("Y 400%", S(200)));
+        if (ImGui::DragInt("##tr_y_size", &t.scoreYSize, 1.f, 50, 400, "Y %d%%")) t.scoreYSize = std::min(400, std::max(50, t.scoreYSize));
+        if (ImGui::IsItemHovered()) helpTip("%s", t.kind == 7 ? "Height of this sample track's lane in the score."
+                                                            : "Height of all this track's lines in the score at once (each line's own Y size is applied on top).");
     }
     comboFit(S(220), "##tr_overlap", &t.scoreOverlap, "Overlap\0Half combine\0");
     if (ImGui::IsItemHovered()) helpTip("Tracks with the same score name share ONE lane.\nOverlap: their shapes are combined into one shape (same colour: one shape, different colours: both colours).\nSeparated: drawn on top of each other at 50% opacity, not combined.");
@@ -2183,8 +2208,17 @@ void drawArrange(float belowH, float rightW) {
                     }
                 }
                 if (down && g_autoDragMoved && g_autoDragOrig.size() == points.size()) {
-                    const double dt = io.KeyShift ? 0.0 : xt(m.x) - g_autoDragStartT;  // Shift = value only
-                    const double dv = valueAtY(m.y, laneY0, laneY1, lo, hi) - g_autoDragStartV;
+                    double dt = io.KeyShift ? 0.0 : xt(m.x) - g_autoDragStartT;  // Shift = x locked (value only)
+                    {   // keep the timeline order: the selection stops at the nearest unselected dot (every dragged lane)
+                        double lo = -1e18, hi = 1e18;
+                        limitDotShift(g_autoDragOrig, g_autoSel, lo, hi);
+                        for (const auto& [key, orig] : g_autoDragOrigMulti) {
+                            const auto sel = g_autoSelMulti.find(key);
+                            if (sel != g_autoSelMulti.end()) limitDotShift(orig, sel->second, lo, hi);
+                        }
+                        if (lo <= hi) dt = std::min(hi, std::max(lo, dt));
+                    }
+                    const double dv = io.KeyCtrl ? 0.0 : valueAtY(m.y, laneY0, laneY1, lo, hi) - g_autoDragStartV;   // Ctrl = y locked (time only)
                     const double dvNorm = hi > lo ? dv / (hi - lo) : 0.0;   // other lanes move by the same share of their own range
                     for (const auto& [key, orig] : g_autoDragOrigMulti) {
                         Track* ot = findTrackById(key.first);
@@ -2347,52 +2381,52 @@ void drawArrange(float belowH, float rightW) {
     }
 
     // ---- automation keyboard: Del deletes dots, Ctrl+A selects the whole lane, Esc clears
-    const bool arrangeKeys = !io.WantTextInput && !g_textEditorFocused &&
+    const bool arrangeKeys = !g_vctlKeys && !io.WantTextInput && !g_textEditorFocused &&
                              (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows | ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) ||
                               ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows));
     bool deletedPoints = false;
     (void)deletedPoints;
     if (arrangeKeys && hasAutoSelection() &&
-        (ImGui::IsKeyPressed(ImGuiKey_Delete, false) || ImGui::IsKeyPressed(ImGuiKey_Backspace, false))) {
+        keys::pressed(keys::Action::Delete)) {
         deleteSelectedAutoPoints();
         deletedPoints = true;
     }
-    if (arrangeKeys && io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_A, false)) {
+    if (arrangeKeys && keys::pressed(keys::Action::SelectAllDots)) {
         if (std::vector<AutoPoint>* lane = selectedAutoLane()) {
             g_autoSel.clear(); g_autoSelMulti.clear();
             for (int i = 0; i < (int)lane->size(); ++i) g_autoSel.insert(i);
         }
     }
-    if (arrangeKeys && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) { g_autoSel.clear(); g_autoSelMulti.clear(); g_selMidiClips.clear(); g_tool = Tool::Select; }
-    if (arrangeKeys && !io.KeyCtrl && !io.KeyAlt && !io.KeyShift) {
-        if (ImGui::IsKeyPressed(ImGuiKey_1, false)) g_tool = Tool::Select;   // 1 = select
-        if (ImGui::IsKeyPressed(ImGuiKey_8, false)) g_tool = Tool::Pen;      // 8 = pen 1
-        if (ImGui::IsKeyPressed(ImGuiKey_9, false)) g_tool = Tool::Pen2;     // 9 = pen 2
-        if (ImGui::IsKeyPressed(ImGuiKey_3, false)) g_tool = Tool::Cut;      // 3 = cut
-        if (ImGui::IsKeyPressed(ImGuiKey_C, false)) g_tool = g_tool == Tool::Cut ? Tool::Select : Tool::Cut;   // C toggles cut
-        if (ImGui::IsKeyPressed(ImGuiKey_4, false)) runJoinTool();           // 4 = join
-        if (ImGui::IsKeyPressed(ImGuiKey_Q, false)) qSelectedClips();
-        if (g_selTrack >= 0 && g_selTrack < nT) {                            // M / S = mute / solo the selected track
+    if (arrangeKeys && keys::pressed(keys::Action::Escape)) { g_autoSel.clear(); g_autoSelMulti.clear(); g_selMidiClips.clear(); g_tool = Tool::Select; }
+    if (arrangeKeys) {   // the key commands (Edit > Key commands...)
+        if (keys::pressed(keys::Action::ToolSelect)) g_tool = Tool::Select;
+        if (keys::pressed(keys::Action::ToolPen)) g_tool = Tool::Pen;
+        if (keys::pressed(keys::Action::ToolPen2)) g_tool = Tool::Pen2;
+        if (keys::pressed(keys::Action::ToolCut)) g_tool = Tool::Cut;
+        if (keys::pressed(keys::Action::CutToggle)) g_tool = g_tool == Tool::Cut ? Tool::Select : Tool::Cut;
+        if (keys::pressed(keys::Action::Join)) runJoinTool();
+        if (keys::pressed(keys::Action::Align)) qSelectedClips();
+        if (g_selTrack >= 0 && g_selTrack < nT) {                            // mute / solo the selected track
             Track& selected = g_proj.tracks[(size_t)g_selTrack];
-            if (ImGui::IsKeyPressed(ImGuiKey_M, false)) { selected.muted = !selected.muted; if (selected.muted) selected.solo = false; }
-            if (ImGui::IsKeyPressed(ImGuiKey_S, false)) { selected.solo = !selected.solo; if (selected.solo) selected.muted = false; }
+            if (keys::pressed(keys::Action::Mute)) { selected.muted = !selected.muted; if (selected.muted) selected.solo = false; }
+            if (keys::pressed(keys::Action::Solo)) { selected.solo = !selected.solo; if (selected.solo) selected.muted = false; }
         }
-        if (io.KeyShift && !io.KeyAlt && !io.KeyCtrl && !io.WantTextInput) {  // Shift+M / Shift+S = global
-            if (ImGui::IsKeyPressed(ImGuiKey_M, false)) {
+        {
+            if (keys::pressed(keys::Action::UnmuteAll)) {
                 const int count = unmuteAllTracks();
                 logLine("[caw] Unmuted all tracks" + std::string(count ? " (" + std::to_string(count) + (count == 1 ? " track)" : " tracks)") : " (none were muted)") + ".");
             }
-            if (ImGui::IsKeyPressed(ImGuiKey_S, false)) {
+            if (keys::pressed(keys::Action::UnsoloAll)) {
                 const int count = unsoloAllTracks();
                 logLine("[caw] Cleared solo on all tracks" + std::string(count ? " (" + std::to_string(count) + (count == 1 ? " track)" : " tracks)") : " (none were solo)") + ".");
             }
         }
     }
-    if (arrangeKeys && io.KeyAlt && !io.KeyCtrl) {
-        if (ImGui::IsKeyPressed(ImGuiKey_H, false)) toggleHideAllAutomation();
-        if (ImGui::IsKeyPressed(ImGuiKey_J, false)) showAllAutomation();
-        if (ImGui::IsKeyPressed(ImGuiKey_M, false)) toggleHideAllMidi();
-        if (ImGui::IsKeyPressed(ImGuiKey_N, false)) showAllMidi();
+    if (arrangeKeys) {
+        if (keys::pressed(keys::Action::HideAutomation)) toggleHideAllAutomation();
+        if (keys::pressed(keys::Action::ShowAutomation)) showAllAutomation();
+        if (keys::pressed(keys::Action::HideMidi)) toggleHideAllMidi();
+        if (keys::pressed(keys::Action::ShowMidi)) showAllMidi();
     }
 
     // MIDI lane: MIDI clips are free regions. Click = select, drag = move (any position), drag an edge = resize,
@@ -2679,6 +2713,14 @@ void drawArrange(float belowH, float rightW) {
     {   // a file dropped from Explorer: on a sample lane it becomes a sample clip at the drop point
         std::string dPath; int dx = 0, dy = 0;
         if (appTakeQueuedFileDrop(dPath, dx, dy)) {
+            std::string low = dPath; for (char& ch : low) ch = (char)std::tolower((unsigned char)ch);
+            if (low.size() > 4 && (low.rfind(".mid") == low.size() - 4 || low.rfind(".midi") == low.size() - 5)) {
+                const int k = importMidiFile(dPath, std::max(0.0, clampTimelineTime(xt((float)dx))));
+                if (k >= 0) { g_selTrack = k; g_selClip = -1; }
+                dPath.clear();
+            }
+        }
+        if (!dPath.empty()) {
             const int dti = laneOf((float)dy);
             if (dti >= 0 && g_proj.tracks[(size_t)dti].kind == 7 && !trackFrozen(g_proj.tracks[(size_t)dti])) {
                 Track& dt = g_proj.tracks[(size_t)dti];
@@ -3065,7 +3107,7 @@ void drawArrange(float belowH, float rightW) {
         }
     }
 
-    if (arrangeKeys && ImGui::IsKeyPressed(ImGuiKey_Delete, false)) {
+    if (arrangeKeys && keys::pressed(keys::Action::Delete)) {
         // one Del removes everything that is selected, on every lane: MIDI regions AND Csound clips (the dots went above)
         if (!g_selMidiClips.empty()) deleteSelectedMidiClips();
         if (!g_selClips.empty()) deleteSelectedClips();
@@ -3075,7 +3117,7 @@ void drawArrange(float belowH, float rightW) {
         if (g_selMidiClips.size() == 1) { if (MidiClip* one = findMidiClip(*g_selMidiClips.begin())) one->editorOpen = true; }
         else { g_multiMidiIds.assign(g_selMidiClips.begin(), g_selMidiClips.end()); g_multiMidiOpen = true; }
     }
-    if (arrangeKeys && io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_D, false) && !g_selClips.empty())
+    if (arrangeKeys && keys::pressed(keys::Action::Duplicate) && !g_selClips.empty())
         duplicateSelectedClips();
 
     layout();  // heights may have changed above
@@ -3308,6 +3350,8 @@ void drawArrange(float belowH, float rightW) {
             }
             if (track.kind == 1) continue;
         }
+        if (track.kind == 8 && baseBottom[(size_t)i] >= bodyMin.y && yTop[(size_t)i] <= bodyMax.y)
+            drawControllerLane(track, dl, bodyMin.x, bodyMax.x, yTop[(size_t)i] + S(3), baseBottom[(size_t)i] - S(3), g_scrollX, g_pps, track.color ? track.color : 0xC8A0E6u);
         int automationLaneIndex = 0;
         for (const auto& [channel, points] : track.automation) {
             if (!autoShown(track, channel)) continue;
@@ -3585,6 +3629,10 @@ void drawArrange(float belowH, float rightW) {
         for (const LaneMeterInfo& lm : (g_liveCsound ? g_engineMeters : g_idleMeters))
             if (lm.trackId == t.id) { meterReserve = (liveVstCh > 0 ? liveVstCh : lm.channels) * S(8) + S(12); break; }
         if (t.kind == 5) meterReserve = 2 * S(8) + S(12);
+        if (t.kind == 8) {   // controller tracks: one value meter per (visible) lane
+            int n = 0; for (const auto& kv : t.automation) if (!t.hiddenAutomation.count(kv.first)) ++n;
+            meterReserve = (float)std::max(1, n) * S(8) + S(12);
+        }
         if (t.kind == 7) {   // sample tracks: one meter per output channel the clips use
             const auto ch = g_sampleMeterCh.find(t.id);
             meterReserve = (float)(ch == g_sampleMeterCh.end() ? 2 : ch->second) * S(8) + S(12);
@@ -3661,6 +3709,38 @@ void drawArrange(float belowH, float rightW) {
             }
         }
 
+        if (t.kind == 8) {   // controller track: a slider-style value bar per lane, in the lane's colour
+            const float barW = S(6) - 1.f, gap = S(2) + 1.f;
+            std::vector<std::pair<std::string, uint32_t>> lanes;
+            int li = 0;
+            for (const auto& kv : t.automation) { if (!t.hiddenAutomation.count(kv.first)) lanes.push_back({kv.first, automationColor(t, kv.first, li)}); ++li; }
+            const int n = std::max(1, (int)lanes.size());
+            const float totalW = (float)n * barW + (float)(n - 1) * gap;
+            const float mx1 = r1.x - S(8), mx0 = mx1 - totalW;
+            const float top = y0 + S(5), bot = y1 - S(5);
+            if (bot - top > S(4)) {
+                for (int k = 0; k < n; ++k) {
+                    const float x0 = mx0 + (float)k * (barW + gap), x1 = x0 + barW;
+                    double v = 0.0; uint32_t rgb = 0x707480u;
+                    if (k < (int)lanes.size()) { v = controllerLaneValue(t, lanes[(size_t)k].first); rgb = lanes[(size_t)k].second; }
+                    const ImU32 fill = IM_COL32((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255, 235);
+                    dl->AddRectFilled(ImVec2(x0, top), ImVec2(x1, bot), IM_COL32(20, 21, 25, 255), S(1.5f));   // the groove
+                    const float fy = bot - (float)std::min(1.0, std::max(0.0, v)) * (bot - top);
+                    dl->AddRectFilled(ImVec2(x0, fy), ImVec2(x1, bot), fill, S(1.5f));                         // the value, like a slider
+                    dl->AddLine(ImVec2(x0, fy), ImVec2(x1, fy), IM_COL32(255, 255, 255, 200), 1.f);            // its edge
+                    dl->AddRect(ImVec2(x0, top), ImVec2(x1, bot), IM_COL32(60, 63, 72, 255), S(1.5f));
+                }
+                ImGui::PushID(710000 + i);
+                ImGui::SetCursorScreenPos(ImVec2(mx0, top));
+                ImGui::InvisibleButton("##ctl_meter", ImVec2(totalW, bot - top));
+                if (ImGui::IsItemHovered()) {
+                    std::string tip = "Value of each lane at the playhead:";
+                    for (const auto& ln : lanes) { char b[64]; std::snprintf(b, sizeof b, "\n%s  %.3f", ln.first.c_str(), controllerLaneValue(t, ln.first)); tip += b; }
+                    helpTip("%s", tip.c_str());
+                }
+                ImGui::PopID();
+            }
+        }
         if (t.kind == 7) {
             const auto it = g_sampleMeterDb.find(t.id);
             const auto chIt = g_sampleMeterCh.find(t.id);
@@ -3848,7 +3928,10 @@ void drawArrange(float belowH, float rightW) {
             prevRight = ImGui::GetItemRectMax().x;
             if (plusClicked) ImGui::OpenPopup("add_automation_lane");
             if (ImGui::IsItemHovered()) helpTip("Add automation lanes and the MIDI lane (the - on a lane removes it)");
-            if (ImGui::BeginPopup("add_automation_lane")) {
+            if (t.kind == 8 && ImGui::BeginPopup("add_automation_lane")) {   // controller track: CC lanes or CAW automation
+                controllerLaneMenu(t);
+                ImGui::EndPopup();
+            } else if (ImGui::BeginPopup("add_automation_lane")) {
                 const ParsedTrack parsed = pdParsedForUi(t);
                 const bool laneHasMidi = trackHasMidi(t);
                 // one plain list: the channels that can still get a lane. A channel that already
@@ -3908,6 +3991,67 @@ void drawArrange(float belowH, float rightW) {
                 if (sClicked) { t.solo = !wasSolo; if (t.solo) t.muted = false; pushVstActiveLive(); }   // mute and solo are exclusive; push live so VSTe tracks react without a restart
                 if (wasSolo) ImGui::PopStyleColor(3);
                 if (ImGui::IsItemHovered()) helpTip(t.solo ? "Unsolo track" : "Solo track (turns mute off)");
+            }
+            if (t.kind == 8 && fitsRow(smallBtnW("R", gst.FramePadding.x))) {   // controller track: record arm
+                ImGui::SameLine(0, S(8));
+                const bool armed = t.ctrlRecord;
+                if (armed) pushBtnOn(ImVec4(0.75f, 0.16f, 0.16f, 1.f));
+                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(std::round(gst.FramePadding.x), m2));
+                ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.5f, 0.f));
+                if (ImGui::Button("R##ctlrec", ImVec2(0.f, row2Hq))) t.ctrlRecord = !armed;
+                ImGui::PopStyleVar(2);
+                prevRight = ImGui::GetItemRectMax().x;
+                if (armed) ImGui::PopStyleColor(3);
+                if (ImGui::IsItemHovered()) helpTip("%s", armed ? "Armed: press Play - the MIDI input and the virtual controller are recorded into this track (notes, CC lanes, keys). Click to disarm."
+                                                               : "Arm for recording: MIDI device (Settings > MIDI) and the virtual controller (View > Virtual controller) are recorded while the timeline plays.");
+            }
+            if (t.kind == 7 && fitsRow(smallBtnW("I", gst.FramePadding.x))) {   // input monitoring: hear the input through this track and its effects
+                ImGui::SameLine(0, S(8));
+                const bool wasMon = samplerec::monitoring(t.id);
+                if (wasMon) pushBtnOn(ImVec4(0.80f, 0.55f, 0.12f, 1.f));
+                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(std::round(gst.FramePadding.x), m2));
+                ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.5f, 0.f));
+                const bool iClicked = ImGui::Button("##mon", ImVec2(smallBtnW("I", gst.FramePadding.x), row2Hq));
+                ImGui::PopStyleVar(2);
+                {   // a circle instead of the letter: drawn, centred on the button (filled while monitoring)
+                    const ImVec2 bmin = ImGui::GetItemRectMin(), bmax = ImGui::GetItemRectMax();
+                    const ImVec2 c(std::round((bmin.x + bmax.x) * 0.5f), std::round((bmin.y + bmax.y) * 0.5f));
+                    const float rad = std::max(3.f, std::round(ImGui::GetFontSize() * 0.28f));
+                    const ImU32 col = ImGui::GetColorU32(ImGuiCol_Text);
+                    if (wasMon) dl->AddCircleFilled(c, rad, col, 20);
+                    else dl->AddCircle(c, rad, col, 20, 1.5f);
+                }
+                prevRight = ImGui::GetItemRectMax().x;
+                if (iClicked) {
+                    if (wasMon && samplerec::recordingTrack(t.id)) logLine("[caw] Monitor: stays on while this track records.");
+                    else samplerec::setMonitor(t, !wasMon);
+                }
+                if (wasMon) ImGui::PopStyleColor(3);
+                if (ImGui::IsItemHovered()) helpTip("%s", wasMon
+                    ? "Monitoring: the input plays through this track (volume, meter and its VSTe effects). Click to stop."
+                    : "Monitor the input: hear the mic / guitar live through this track and its VSTe effects (use headphones). DSP must be on. R turns it on too.");
+            }
+            if (t.kind == 7 && fitsRow(smallBtnW("R", gst.FramePadding.x))) {   // record from the soundcard input into this sample track
+                ImGui::SameLine(0, S(8));
+                const bool wasRec = samplerec::recordingTrack(t.id);
+                if (wasRec) {   // red while recording; blinks with the input level
+                    const float lv = 0.55f + 0.45f * std::min(1.f, samplerec::level() * 3.f);
+                    pushBtnOn(ImVec4(0.75f * lv + 0.2f, 0.12f, 0.12f, 1.f));
+                }
+                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(std::round(gst.FramePadding.x), m2));
+                ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.5f, 0.f));
+                const bool rClicked = ImGui::Button("R##rec", ImVec2(0.f, row2Hq));
+                ImGui::PopStyleVar(2);
+                prevRight = ImGui::GetItemRectMax().x;
+                if (rClicked) {
+                    if (wasRec) samplerec::stop();
+                    else if (samplerec::recording()) logLine("[caw] Record: another track is recording - stop it first.");
+                    else samplerec::start(t);
+                }
+                if (wasRec) ImGui::PopStyleColor(3);
+                if (ImGui::IsItemHovered()) helpTip("%s", wasRec
+                    ? ("Recording " + std::to_string((int)samplerec::seconds()) + " s - click (or Stop) to finish: the take becomes a sample clip at the start point.").c_str()
+                    : "Record from the audio input (Settings > Audio > Input) into this track, from the playhead on. Monitoring turns on, so you hear yourself through the track's effects while the timeline plays. The DRY input is recorded (the effects stay live and editable); the take is moved earlier by the soundcard latency. Click again or press Stop to finish.");
             }
             if ((trackCanFreeze(t) || t.kind == 4) && fitsRow(smallBtnW("LKD", gst.FramePadding.x))) {   // freeze (Cubase-style lock): render the track (or the rack with its sources) into a WAV and lock it
                 ImGui::SameLine(0, S(8));
@@ -4296,6 +4440,8 @@ void drawArrange(float belowH, float rightW) {
         if (ImGui::MenuItem("Add VSTe")) { g_selTrack = addVstTrack(false); g_selClip = -1; }
         if (ImGui::IsItemHovered()) helpTip("A VST3 effect with audio input and parameter automation.");
         if (ImGui::MenuItem("Add sample track")) { g_selTrack = addAudioTrack(); g_selClip = -1; }
+        if (ImGui::MenuItem("Add controller track")) { g_selTrack = addControllerTrack(); g_selClip = -1; }
+        if (ImGui::IsItemHovered()) helpTip("MIDI and keyboard data on the timeline: import a .mid (Cubase, any DAW) with all its CC data, record from a MIDI device or the virtual controller, draw CC lanes. It plays the VST tracks (their midi = routing), Csound / PD / SC and the MIDI out.");
         if (ImGui::IsItemHovered()) helpTip("Clips that hold an audio file (WAV, or anything FFmpeg reads). Double-click the lane to add one, or drag a file from Explorer onto the lane. Its CAW code drives length (rate), volume (gain), direction (reverse) and routing. Start it with the Run sample button.");
         ImGui::Separator();
         if (ImGui::MenuItem("Add graph track")) { g_selTrack = addFreeAutomationTrack(); g_selClip = -1; }
@@ -4440,7 +4586,9 @@ void drawArrange(float belowH, float rightW) {
                     std::string err;
                     if (const auto data = audioClipData(ac, err)) { ac.audioSegs.push_back({0.0, data->duration()}); ac.dur = std::max(0.05, data->duration()); }
                 }
-                if (ImGui::MenuItem("Edit sample...")) { openSoundEditor(ac.id, ac.audioView); ImGui::CloseCurrentPopup(); }   // opens the editor in the clip's current view (waveshape / spectrogram)
+                if (ImGui::MenuItem("Edit sample...")) { openSoundEditor(ac.id, ac.audioView); ImGui::CloseCurrentPopup(); }
+                if (ImGui::MenuItem("Decode / encode...")) { openSampleCodec(ac.id); ImGui::CloseCurrentPopup(); }
+                if (ImGui::IsItemHovered()) helpTip("%s", "Turn the sound into editable text (partials, slices or one character per sample), change it any way you like and encode it back into the clip.");   // opens the editor in the clip's current view (waveshape / spectrogram)
                 if (ImGui::IsItemHovered()) helpTip("A big window with its own timeline: zoom down to single samples, select, cut, fade, normalize and save the file. The editor opens in the clip's chosen view (waveshape / spectrogram below).");
                 ImGui::Separator();
                 int view = ac.audioView;
@@ -5166,7 +5314,7 @@ void drawEditor() {
                         g_textEditorFocused = true;
                         // SUPERCOLLIDER-STYLE: Alt+Enter pushes the clip's code into the engine now (the TextEditor
                         // ignores Alt+Enter, so no newline is inserted - see TextEditor.cpp Enter handling).
-                        if (ImGui::GetIO().KeyAlt && (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false)))
+                        if (keys::pressed(keys::Action::Run))
                             applyClipCodeNow(clip, lane);
                     }
                     ImGui::SetNextItemWidth(S(150));
@@ -5359,7 +5507,7 @@ void drawEditor() {
                             };
                             // SUPERCOLLIDER-STYLE: Alt+Enter pushes the edited patch to the running engine now
                             // (the TextEditor ignores Alt+Enter, so no newline is inserted).
-                            if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && ImGui::GetIO().KeyAlt && (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false))) {
+                            if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && keys::pressed(keys::Action::Run)) {
                                 if (saveAndApply()) g_clipCodeDirty.erase(clip.id);
                             }
                             struct LiveEdit { std::size_t hash = 0; double changedAt = 0.0, checkedAt = 0.0; bool tried = false; };
@@ -5453,7 +5601,7 @@ void drawEditor() {
                     g_textEditorFocused = true;
                     // SUPERCOLLIDER-STYLE: Alt+Enter pushes the clip's code into the running engine now
                     // (the TextEditor ignores Alt+Enter, so no newline is inserted).
-                    if (ImGui::GetIO().KeyAlt && (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false)))
+                    if (keys::pressed(keys::Action::Run))
                         applyClipCodeNow(clip, lane);
                 }
                 const ImGuiStyle& st = ImGui::GetStyle();
@@ -5793,7 +5941,7 @@ void drawMultiMidiEditor() {
                     ImGui::SameLine();
                     const bool qButton = ImGui::SmallButton("Q##multi_note_sync");
                     const bool qKey = !io.WantTextInput && !io.KeyCtrl && !io.KeyShift && !io.KeyAlt &&
-                        ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && ImGui::IsKeyPressed(ImGuiKey_Q, false);
+                        !g_vctlKeys && ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && ImGui::IsKeyPressed(ImGuiKey_Q, false);
                     if (qButton || qKey) {   // align notes to the earliest timeline start
                         historyFlush();
                         double first = 1e300;
@@ -6081,7 +6229,7 @@ void drawMidiEditor() {
                 ImGui::SameLine();
                 const bool qButton = ImGui::SmallButton("Q##midi_note_sync");
                 const bool qKey = !io.WantTextInput && !io.KeyCtrl && !io.KeyShift && !io.KeyAlt &&
-                    ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && ImGui::IsKeyPressed(ImGuiKey_Q, false);
+                    !g_vctlKeys && ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && ImGui::IsKeyPressed(ImGuiKey_Q, false);
                 if (qButton || qKey) {
                     historyFlush();
                     double first = 1e300;
@@ -6358,3 +6506,6 @@ void drawMidiEditor() {
     }
 }
 #include "app.h"
+
+#include "app.h"
+void sampleRecordTick() { samplerec::tick(); }

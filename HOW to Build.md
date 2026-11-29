@@ -1,10 +1,12 @@
 # How to build CAW
 
-The short version. Every step, and what each script does inside, is in **[HOW to Build detailed.md](HOW%20to%20Build%20detailed.md)**.
+The short version. Every step, and what each script does inside, is in **[HOW to Build detailed.md](HOW%20to%20Build%20detailed.md)**. For using CAW, see **[HOW to work with CAW.md](HOW%20to%20work%20with%20CAW.md)**.
 
-CAW is one program. The engines are **separate** libraries it loads at run time. Build CAW first, then only the engines you use, one at a time, in any order. Without an engine CAW still runs; VST and sample tracks need none.
+CAW is one program. The engines are **separate** libraries it loads at run time. Build CAW first, then only the engines you use, one at a time, in any order. Without an engine CAW still runs; VST, sample and controller tracks need none.
 
-> **Status:** Windows is tested. The Linux build of CAW runs (Ubuntu 24.10). These parts are new and not fully tested yet: the macOS build, the VST3 editor windows on Linux (X11) and macOS (Cocoa), the engine scripts, and the Linux/macOS packages.
+CAW's build downloads Dear ImGui, PortAudio, GLFW, the VST3 SDK and RtMidi (MIDI devices) by itself. Add `-DCAW_RTMIDI=OFF` to build without MIDI devices.
+
+> **Status:** Windows is tested. The Linux build of CAW runs (Ubuntu 24.10). These parts are new and not fully tested yet: the macOS build, the VST3 editor windows on Linux (X11) and macOS (Cocoa), the engine scripts, the Linux/macOS packages and MIDI devices.
 
 ---
 
@@ -30,7 +32,7 @@ CAW is one program. The engines are **separate** libraries it loads at run time.
 
 **Tools (once, Ubuntu):**
 ```bash
-sudo apt install -y build-essential cmake ninja-build git unzip \
+sudo apt install -y build-essential cmake ninja-build git unzip curl \
   libasound2-dev libjack-jackd2-dev libgl1-mesa-dev \
   libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
   libxkbcommon-dev libwayland-dev wayland-protocols fonts-dejavu
@@ -51,7 +53,7 @@ SC_TAG=Version-3.13.0 ./build-supercollider.sh   # CAW's SuperCollider
 ```
 Or all three in one go: `./build-engines.sh`. Restart CAW afterwards.
 
-**3. Package (optional):** in `installer/linux/`, run `./1-prepare.sh`, then `./2-build-appimage.sh`. The result is `Output/CAW-<version>-x86_64.AppImage`.
+**3. Package (optional):** in `installer/linux/`, run `./1-prepare.sh`, then `./2-build-appimage.sh`. The result is `Output/CAW-<version>-x86_64.AppImage` (users on Ubuntu 24.04+ may need `sudo apt install libfuse2t64`).
 
 **VST3:** put Linux `.vst3` plugins in `~/.vst3`. **Open** shows the plugin's editor in an X11 window (needs X11 or XWayland).
 
@@ -59,7 +61,7 @@ Or all three in one go: `./build-engines.sh`. Restart CAW afterwards.
 
 ## macOS
 
-**Tools (once):** `xcode-select --install`, then `brew install cmake ninja git`.
+**Tools (once):** `xcode-select --install`, then `brew install cmake ninja git`. Full Xcode isn't needed.
 
 **1. CAW:** `./build.sh nostart` (or `CAW_UNIVERSAL=1 ./build.sh nostart` for Intel + Apple Silicon). The result is `build/caw.app`. The first time, right‑click → **Open**.
 

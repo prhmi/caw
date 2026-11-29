@@ -199,6 +199,7 @@ void recFeed(int idx, float v) {
             }
         }
 }
+#include "engine_midi.h"
 #include "app.h"
 void drainPdControlOutputs() {
     if(!g_mixedPd && !g_pdEngineOn)return;
@@ -388,6 +389,32 @@ std::string scBootstrap(int outputChannels, int serverPort) {
         << "OSCdef(\\cawStopAll, { |msg| ~cawgeneration = ~cawgeneration + 1; ~cawgroups.values.do { |group| group.free; }; ~cawgroups.clear; ~cawcancelled.clear; }, '/caw/stopAll');\n"
         << "OSCdef(\\cawResume, { |msg| s.sendStatusMsg; ~cawforcerunning.value; \"CAW_SC_READY\".postln; }, '/caw/resume');\n"
         << "~cawr = IdentityDictionary.new;   // CAW hub (caws/cawr): SC clips read ~cawr[\\name]\n"
+        // ENGINE MIDI (engine_midi.h): ~cawmidi is a MIDIOut-like object - Pbind(\\type, \\midi, \\midiout, ~cawmidi)
+        // and ~cawmidi.noteOn(chan, note, vel) / noteOff / control / bend / program / touch all reach the VST tracks.
+        << "~cawmidi = (); ~cawmidi.know = true; ~cawmidi.latency = 0;\n"
+        << "~cawmidi.send = { |self, st, a = 0, b = 0| (\"CAWMIDI \" ++ st.asInteger ++ \" \" ++ a.asInteger.clip(0, 127) ++ \" \" ++ b.asInteger.clip(0, 127)).postln };\n"
+        << "~cawmidi.noteOn = { |self, ch = 0, note = 60, vel = 100| self.send(0x90 + ch.asInteger.clip(0, 15), note, vel) };\n"
+        << "~cawmidi.noteOff = { |self, ch = 0, note = 60, vel = 0| self.send(0x80 + ch.asInteger.clip(0, 15), note, vel) };\n"
+        << "~cawmidi.control = { |self, ch = 0, num = 1, val = 0| self.send(0xB0 + ch.asInteger.clip(0, 15), num, val) };\n"
+        << "~cawmidi.program = { |self, ch = 0, num = 0| self.send(0xC0 + ch.asInteger.clip(0, 15), num, 0) };\n"
+        << "~cawmidi.touch = { |self, ch = 0, val = 0| self.send(0xD0 + ch.asInteger.clip(0, 15), val, 0) };\n"
+        << "~cawmidi.polyTouch = { |self, ch = 0, note = 60, val = 0| self.send(0xA0 + ch.asInteger.clip(0, 15), note, val) };\n"
+        << "~cawmidi.bend = { |self, ch = 0, val = 8192| self.send(0xE0 + ch.asInteger.clip(0, 15), val.asInteger.clip(0, 16383) & 127, val.asInteger.clip(0, 16383) >> 7) };\n"
+        << "~cawmidi.allNotesOff = { |self, ch = 0| self.control(ch, 123, 0) };\n"
+        // CONTROL BUS IN: controller tracks, the MIDI-in device and the virtual controller.
+        //   ~cawmidiin = { |status, d1, d2| ... };      every message (status includes the channel)
+        //   ~cawnoteon / ~cawnoteoff = { |ch, note, vel| ... };   ~cawcc = { |ch, num, val| ... };
+        //   ~cawkey = { |code, down| ... };             ASCII keys (down 1 = press, 0 = release)
+        //   ~cawccval[num] = the last value of CC num (0..127)
+        << "~cawccval = Array.fill(128, 0);\n"
+        << "OSCdef(\\cawMidiIn, { |msg| var st = msg[1].asInteger, a = msg[2].asInteger, b = msg[3].asInteger, ty = st & 0xF0, ch = st & 15;\n"
+        << "    if (ty == 0xB0) { ~cawccval[a] = b; };\n"
+        << "    ~cawmidiin !? { ~cawmidiin.value(st, a, b) };\n"
+        << "    if (ty == 0x90 and: { b > 0 }) { ~cawnoteon !? { ~cawnoteon.value(ch, a, b) } };\n"
+        << "    if (ty == 0x80 or: { ty == 0x90 and: { b == 0 } }) { ~cawnoteoff !? { ~cawnoteoff.value(ch, a, b) } };\n"
+        << "    if (ty == 0xB0) { ~cawcc !? { ~cawcc.value(ch, a, b) } };\n"
+        << "}, '/caw/midi');\n"
+        << "OSCdef(\\cawKeyIn, { |msg| ~cawkey !? { ~cawkey.value(msg[1].asInteger, msg[2].asInteger) } }, '/caw/key');\n"
         // CAW AUDIO BUSES (caw_audio_bus.h): ~cawbsend.("name", sig) writes a stereo signal into the named
         // bus (CAW moves it to Csound / PD / the other engines); ~cawbrecv.("name") reads one (2 channels).
         // CAW maps every name the SC code uses to a reserved send slot / input pair (/caw/busmap).
@@ -716,8 +743,14 @@ void scheduleScTimeline(double from, bool restart )
 #include "app.h"
 void pollScEngine(float /*dt*/) {
     if (!g_scEngine.active()) return;
+    {   // controller tracks / MIDI in / virtual controller -> the SC language (~cawmidiin, ~cawkey)
+        static ctrlbus::Reader reader;
+        if (g_scReady) reader.drain([](const ctrlbus::Msg& m) { if (m.key) g_scEngine.sendKey(m.d1, m.down); else g_scEngine.sendMidi(m.status, m.d1, m.d2); });
+        else reader.started = false;
+    }
     for (const std::string& line : g_scEngine.takeOutput()) {
         // CAWS <name> <value> = a SuperCollider clip sends into CAW's shared hub (caws/cawr).
+        if (cawmidi::line(line)) continue;   // ~cawmidi: SuperCollider MIDI out -> the VST tracks
         if (line.rfind("CAWS ", 0) == 0) {
             std::istringstream parsed(line.substr(5));
             std::string name;
@@ -1029,7 +1062,7 @@ void collectCawBusNames(std::vector<std::string>& sends, std::vector<std::string
 }
 #include "app.h"
 std::vector<std::string> collectCawHubNames() {
-    static const std::regex sendRe(R"re((?:^|\n)[ \t]*caws[ \t]+[^,;\r\n]+,[ \t]*"([A-Za-z0-9_/-]+)")re");
+    static const std::regex sendRe(R"re((?:^|\n)[ \t]*caws[ \t]+[^;\r\n]+,[ \t]*"([A-Za-z0-9_/-]+)")re");
     static const std::regex recvRe(R"re((?:^|\n)[ \t]*[ki][A-Za-z0-9_]+[ \t]+cawr[ \t]+"([A-Za-z0-9_/-]+)")re");
     std::set<std::string> names;
     for (const Track& t : g_proj.tracks)
@@ -1876,6 +1909,8 @@ void startVstEngine() {
     const bool kept = vstSolo().ready();   // Stop VST keeps the plugins loaded: this Run resumes them
     if (kept && jobs.empty()) vstSolo().unload();   // the plugin was removed while stopped: free its instances
     vstSolo().setEngineOn(true);
+    engineMidiRefresh();   // Csound / PD / SC MIDI out -> the VST tracks (their "midi =" routing lines)
+    cawmidi::engineOn().store(true, std::memory_order_release);
     if (jobs.empty()) {
         playNotice("The VST engine is on. Load a .vst3 into a VST track (right-click the track) - it starts by itself.",
                    "DSP VST: waiting for a plugin");
@@ -1898,6 +1933,7 @@ void stopVstEngine(bool unloadPlugins) {
         return;
     }
     g_vstEngineOn = false;
+    cawmidi::engineOn().store(false, std::memory_order_release);
     g_vstIdleNoPlugin = false;
     g_vstFailedRetryT = 0.0;
     g_vstJobsT = 0.0;
@@ -5613,4 +5649,23 @@ bool freezeVsteBegin(int rackIdx) {
     logLine("[caw] Locking the rack \"" + rack.name + "\": rendering " + std::to_string(sources.size()) +
             " source(s) through its plugins, " + std::to_string(g_freeze.t1 - g_freeze.t0) + " s to " + g_freeze.finalPath);
     return true;
+}
+
+#include "app.h"
+// ENGINE MIDI (engine_midi.h): which VST track hears which MIDI channels / CC->P mappings, from each
+// track's Routing text. Cheap: called when the VST engine starts and after a routing Run.
+void engineMidiRefresh() {
+    static bool sinkSet = false;
+    if (!sinkSet) {
+        sinkSet = true;
+        cawmidi::sink().midi = [](int trackId, int status, int d1, int d2) { vstSolo().stageMidi(trackId, status, d1, d2); };
+        cawmidi::sink().param = [](int trackId, int slot, double v) { vstSolo().pushParamOverride(trackId, slot, std::max(0.0, std::min(1.0, v))); };
+    }
+    auto t = std::make_shared<cawmidi::Table>();
+    for (const Track& tr : g_proj.tracks)
+        if (tr.kind == 3 || tr.kind == 4) {
+            cawmidi::Target tg = cawmidi::parse(tr.id, tr.kind == 3, tr.vstRouteCode);
+            if (tg.channels) t->targets.push_back(tg);
+        }
+    cawmidi::setTable(std::move(t));
 }

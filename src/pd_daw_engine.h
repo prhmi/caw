@@ -14,6 +14,7 @@
 #include "pd_channels.h"
 #include "caw_audio_bus.h"
 #include "caw_audio_in.h"
+#include "ctrl_bus.h"
 #include <atomic>
 #include <array>
 #include <chrono>
@@ -462,6 +463,11 @@ private:
                     setStatus("PD processing: "+sink.error);break;
                 }
                 publishRuntimeMessages();
+                // CONTROL BUS (controller tracks, MIDI in, virtual controller) -> every PD clip:
+                // [notein] [ctlin] ... and [r caw-key] / [r caw-keyup]
+                ctrlIn_.drain([&](const ctrlbus::Msg& m){
+                    for(auto& clip:sink.clips)if(clip.pd){ if(m.key)clip.pd->keyIn(m.d1,m.down); else clip.pd->midiIn(m.status,m.d1,m.d2); }
+                });
                 // CAW hub (caws/cawr): push shared bus values into every running PD
                 // clip instance. A patch without [r $0-cawr-<name>] ignores them.
                 if(hub_) {
@@ -524,6 +530,7 @@ private:
     std::atomic<std::int64_t> position_{-1};
     mutable std::mutex mutex_;Command command_;std::string status_="PD off.";
     CawHub* hub_=nullptr;std::uint64_t hubSeen_=0;
+    ctrlbus::Reader ctrlIn_;   // worker thread only
     std::vector<pd_timeline::Event> pendingPlan_;
     std::string planError_;
     std::vector<std::string> notes_;

@@ -364,6 +364,15 @@ public:
         std::vector<unsigned char> args; appendString(args, name.empty() ? std::string("-") : name); appendInt(args, kind); appendInt(args, index);
         return sendMessage("/caw/busmap", ",sii", args);
     }
+    // CONTROL BUS -> the SC language: /caw/midi status d1 d2  and  /caw/key code down
+    bool sendMidi(int status, int d1, int d2) {
+        std::vector<unsigned char> args; appendInt(args, status); appendInt(args, d1); appendInt(args, d2);
+        return sendMessage("/caw/midi", ",iii", args);
+    }
+    bool sendKey(int code, bool down) {
+        std::vector<unsigned char> args; appendInt(args, code); appendInt(args, down ? 1 : 0);
+        return sendMessage("/caw/key", ",ii", args);
+    }
     bool sendHub(const std::string& name, float value) {
         std::vector<unsigned char> args; appendString(args, name); appendFloat(args, value);
         return sendMessage("/caw/hub", ",sf", args);

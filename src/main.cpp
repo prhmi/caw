@@ -7,6 +7,7 @@
 #include "imgui_impl_dx11.h"
 #include "imgui_impl_win32.h"
 #include "ui_texture.h"
+#include "touch_gestures.h"
 
 #include <d3d11.h>
 #include <shellapi.h>
@@ -66,7 +67,55 @@ static void destroyDevice() {
     if (g_dev) { g_dev->Release(); g_dev = nullptr; }
 }
 
+// TOUCHPAD -> the virtual controller (touch_gestures.h). Windows sends a precision touchpad as:
+// two-finger scroll = WM_MOUSEWHEEL / WM_MOUSEHWHEEL, pinch = Ctrl + WM_MOUSEWHEEL (or WM_GESTURE
+// zoom on some drivers), rotate = WM_GESTURE. While the controller window has the focus the gesture is
+// taken by it and NOT passed on to CAW's own scrolling / zooming.
+static ULONGLONG g_gestureZoomLast = 0, g_gestureRotLast = 0;
+static bool feedGesture(UINT msg, WPARAM wp, LPARAM lp) {
+    const bool cap = gesture::captured().load(std::memory_order_relaxed);
+    switch (msg) {
+    case WM_MOUSEWHEEL: {
+        const double d = (double)GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA;
+        if (GET_KEYSTATE_WPARAM(wp) & MK_CONTROL) gesture::addZoom(d * 0.1);   // precision touchpad pinch
+        else gesture::addScroll(0.0, d);
+        return cap;
+    }
+    case WM_MOUSEHWHEEL:
+        gesture::addScroll((double)GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA, 0.0);
+        return cap;
+    case WM_GESTURE: {
+        GESTUREINFO gi{}; gi.cbSize = sizeof(gi);
+        if (!GetGestureInfo((HGESTUREINFO)lp, &gi)) return false;
+        if (gi.dwID == GID_ZOOM) {
+            if (!(gi.dwFlags & GF_BEGIN) && g_gestureZoomLast) gesture::addZoom(((double)gi.ullArguments - (double)g_gestureZoomLast) / 400.0);
+            g_gestureZoomLast = gi.ullArguments;
+            if (gi.dwFlags & GF_END) g_gestureZoomLast = 0;
+            gesture::setFingers(2);
+        } else if (gi.dwID == GID_ROTATE) {
+            const double a = GID_ROTATE_ANGLE_FROM_ARGUMENT(LOWORD(gi.ullArguments));
+            if (!(gi.dwFlags & GF_BEGIN)) gesture::addRotate(a - (double)g_gestureRotLast / 1000.0);
+            g_gestureRotLast = (ULONGLONG)(a * 1000.0);
+            gesture::setFingers(2);
+        } else if (gi.dwID == GID_TWOFINGERTAP) { gesture::addTap(); gesture::setFingers(2); }
+        else if (gi.dwID == GID_END) gesture::setFingers(0);
+        CloseGestureInfoHandle((HGESTUREINFO)lp);
+        return cap;
+    }
+    case WM_POINTERDOWN: case WM_POINTERUP: case WM_POINTERUPDATE: {
+        // precision touchpads that expose contacts: count the fingers touching now
+        static int contacts = 0;
+        if (msg == WM_POINTERDOWN) ++contacts;
+        if (msg == WM_POINTERUP) { contacts = contacts > 0 ? contacts - 1 : 0; if (contacts == 0) gesture::addTap(); }
+        gesture::setFingers(contacts);
+        return false;
+    }
+    }
+    return false;
+}
+
 static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (feedGesture(msg, wp, lp)) return 0;   // the virtual controller took this gesture
     if (ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp)) return true;
     switch (msg) {
     case WM_SIZE:

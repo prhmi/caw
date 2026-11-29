@@ -369,6 +369,7 @@ inline std::unordered_map<int, std::unique_ptr<TextEditor>> g_clipCodeEditors;  
 
 inline bool g_quitRequested = false;             // Ctrl+Q / File > Exit
 
+inline bool g_vctlKeys = false;                 // the virtual controller plays the keyboard: every CAW shortcut is off (except Alt+K)
 inline bool g_codeTyping = false;               // the text cursor is inside a code editor text area (Space types a space)
 
 inline bool g_codeClickHit = false;
@@ -619,6 +620,8 @@ struct LogLine {
 };
 
 inline std::vector<LogLine> g_log;
+inline std::set<size_t> g_logSel;               // console: selected lines (indexes into g_log)
+inline size_t g_logAnchor = 0;
 
 inline bool g_logAuto = true, g_logDirty = false;
 
@@ -794,6 +797,9 @@ struct StrCtx { std::string* s; ImGuiInputTextCallback chain; };
 inline std::map<int, std::string> g_scTimelineCode;
 
 inline bool g_scoreOpen = false;
+inline bool g_keyEditorOpen = false;            // Edit > Key commands...
+inline bool g_scoreLiveOpen = false;            // Score > Live
+inline bool g_consoleExportOpen = false;        // File > Export > Console...
 
 inline bool g_scoreMapOpen = false;
 

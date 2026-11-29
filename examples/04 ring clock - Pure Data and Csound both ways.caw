@@ -1,0 +1,421 @@
+CAW_PROJECT 69
+48000 32 2 0 1 440 512 2048 -1 -1 0 2 17 0
+9
+portaudio
+6
+csound
+10
+render.wav
+0
+
+0
+
+0
+
+0
+2
+TRACK 1 0 0 76 14768750
+9
+RingClock
+0
+
+1
+0.0 24.0 0 101 1 0
+10
+RingClock1
+15
+04_ringclock.pd
+0
+
+1
+0
+0
+0
+0
+0
+0 0
+END_TRACK
+TRACK 2 0 0 76 15112778
+5
+Drums
+0
+
+1
+0.0 24.0 0 201 1 0
+6
+Drums1
+470
+; Csound listens to the Pure Data clock ("step" 0..15): a kick on every 4th step, a hat
+; between. The kick also goes back to PD as AUDIO (bus "kick") and ring-modulates PD's tone.
+kStep cawr "step"
+kNew  changed2 kStep
+if kNew == 1 then
+  if (kStep % 4) == 0 then
+    event "i", "KickVoice", 0, 0.4
+  elseif (kStep % 2) == 1 then
+    event "i", "HatVoice", 0, 0.06
+  endif
+endif
+kGlow = 0.5 + 0.5 * oscili:k(1, 0.11)
+caws kGlow, "glow"     ; PD's tone drifts with this
+
+0
+
+1
+0
+0
+0
+0
+0
+0 0
+END_TRACK
+SCORE 60 0 0
+10
+Ring clock
+11
+CAW example
+0
+
+0 0
+0
+
+0
+
+0 0
+0
+
+0
+
+SCORE2 0 0 1 1 1 0
+0
+
+0 0
+0 0 0
+0
+
+0 0
+0 0 0
+0
+
+SCORE3 0
+0 0
+0 0
+SCORE4 0 4 4 0
+0
+
+0
+
+0
+
+0
+
+SCORE6 1
+0
+
+0
+
+0 0
+0 0 0
+0
+
+0 0
+0 0 0
+SCORE7 0
+0
+0
+TRACKS8
+6 0 0 1 0 0
+0 0 0 1 0 0
+GRAPH1
+0 0 0
+0 0 0
+GRAPH2
+0
+0
+GRAPH3
+0
+0
+MARKS2
+0
+0
+MARKS3
+0
+0
+MARKS4
+0
+0
+MARKS5
+0
+0
+MARKS6
+0
+0
+AUTOLINE
+FOLDERS1
+0
+0
+0
+INSERT1
+0
+
+0
+POOL2
+0
+SCORE8 0
+INSTR1
+2
+151
+instr KickVoice
+  aE  expseg 1, p3, 0.001
+  aP  expseg 150, 0.07, 46
+  aK  = oscili(aE * 0.75, aP)
+  cawbsend "kick", aK, aK
+  outch 1, aK, 2, aK
+endin
+116
+instr HatVoice
+  aN noise 0.12, 0
+  aE expseg 1, p3, 0.001
+  aH buthp aN * aE, 7000
+  outch 1, aH, 2, aH * 0.8
+endin
+CLIPUI1
+0
+0
+0
+
+0
+0
+
+0
+0
+0
+
+0
+0
+
+ORCHESTRA1
+0
+
+CAWSCORE1
+0
+0
+VST3
+0 2
+0
+
+0
+
+0
+0 2
+0
+
+0
+
+0
+VSTIN2
+0
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+VSTINRX1
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+VSTOUTW1
+0
+0
+VSTCH1
+0
+0 0 0 0 0 0 0 0 
+0
+0 0 0 0 0 0 0 0 
+VSTROUTE1
+0
+
+0
+
+VSTCID1
+0
+
+0
+
+AUTOSAVE1 0 5
+MASTER1 1
+EXPORT1 2 24 320
+RENDERMODE1 0
+EXPORTRANGE1 0 0
+EXTENS1 0 0 0 0
+UIFONT1 17
+VSTPARAMS1
+0
+0
+FFMPEG1
+0
+
+LOOP1 0 0 0
+AUDIO1
+1
+0
+
+0 1 0 1 0 0
+1
+0
+
+0 1 0 1 0 0
+AUDIOR1
+1
+0 0
+1
+0 0
+VSTSTATE1
+0
+
+0
+
+TRACKV1
+1
+1
+MASTERFX1
+0 0
+
+0
+
+0
+
+0
+
+0 0
+
+0
+
+0
+
+0
+
+0 0
+
+0
+
+0
+
+0
+
+0 0
+
+0
+
+0
+
+0
+
+0 0
+
+0
+
+0
+
+0
+
+0 0
+
+0
+
+0
+
+0
+
+0 0
+
+0
+
+0
+
+0
+
+0 0
+
+0
+
+0
+
+0
+
+FREEZE1
+0 0
+
+0 0
+0 0
+
+0 0
+VSTCHANS1
+0
+0
+VSTSYNC1
+0
+0
+VSTBYPASS1
+0
+0
+CTRL1
+0 0 100 0
+0 0 100 0

@@ -1,0 +1,551 @@
+CAW_PROJECT 69
+48000 32 2 0 1 440 512 2048 -1 -1 0 2 17 0
+9
+portaudio
+6
+csound
+10
+render.wav
+0
+
+0
+
+0
+
+0
+3
+TRACK 1 0 0 76 5949550
+9
+Conductor
+0
+
+1
+0.0 24.0 0 101 1 0
+10
+Conductor1
+310
+// SuperCollider track 1, the conductor: every 2 s a new root note and a density,
+// sent as numbers to every engine
+(
+Routine {
+    var roots = [48, 51, 53, 55, 58];
+    loop {
+        ("CAWS root " ++ roots.choose).postln;
+        ("CAWS density " ++ rrand(0.2, 1.0)).postln;
+        2.wait;
+    }
+}.play;
+)
+
+0
+
+1
+0
+0
+0
+0
+0
+0 0
+END_TRACK
+TRACK 2 0 0 76 7849853
+5
+Swarm
+0
+
+1
+0.0 24.0 0 201 1 0
+6
+Swarm1
+469
+// SuperCollider track 2: a swarm of soft sines around the conductor's root
+(
+Routine {
+    loop {
+        var root = ~cawr[\root] ? 48, dens = ~cawr[\density] ? 0.5;
+        { var f = (root + [0, 7, 12, 19, 24].choose).midicps * rrand(0.995, 1.005);
+          var e = EnvGen.kr(Env.perc(0.02, rrand(0.6, 1.8)), doneAction: 2);
+          Pan2.ar(SinOsc.ar(f) * e * 0.06, rrand(-0.8, 0.8)) }.play(target: ~cawgroup);
+        (0.35 - (dens * 0.27)).wait;
+    }
+}.play;
+)
+
+0
+
+1
+0
+0
+0
+0
+0
+0 0
+END_TRACK
+TRACK 3 0 0 76 15112778
+4
+Bass
+0
+
+1
+0.0 24.0 0 301 1 0
+5
+Bass1
+263
+; Csound follows the SC conductor: a plucked bass on every new root, louder when the swarm is dense
+kRoot cawr "root"
+kDens cawr "density"
+kNew  changed2 kRoot
+if kNew == 1 && kRoot > 0 then
+  event "i", "PluckVoice", 0, 1.9, kRoot - 12, 0.12 + kDens * 0.2
+endif
+
+0
+
+1
+0
+0
+0
+0
+0
+0 0
+END_TRACK
+SCORE 60 0 0
+9
+Conductor
+11
+CAW example
+0
+
+0 0
+0
+
+0
+
+0 0
+0
+
+0
+
+0 0
+0
+
+0
+
+SCORE2 0 0 1 1 1 0
+0
+
+0 0
+0 0 0
+0
+
+0 0
+0 0 0
+0
+
+0 0
+0 0 0
+0
+
+SCORE3 0
+0 0
+0 0
+0 0
+SCORE4 0 4 4 0
+0
+
+0
+
+0
+
+0
+
+0
+
+0
+
+SCORE6 1
+0
+
+0
+
+0 0
+0 0 0
+0
+
+0 0
+0 0 0
+0
+
+0 0
+0 0 0
+SCORE7 0
+0
+0
+0
+TRACKS8
+5 0 0 1 0 0
+5 0 0 1 0 0
+0 0 0 1 0 0
+GRAPH1
+0 0 0
+0 0 0
+0 0 0
+GRAPH2
+0
+0
+0
+GRAPH3
+0
+0
+0
+MARKS2
+0
+0
+0
+MARKS3
+0
+0
+0
+MARKS4
+0
+0
+0
+MARKS5
+0
+0
+0
+MARKS6
+0
+0
+0
+AUTOLINE
+FOLDERS1
+0
+0
+0
+0
+INSERT1
+0
+
+0
+POOL2
+0
+SCORE8 0
+INSTR1
+1
+122
+instr PluckVoice
+  aS pluck p5, cpsmidinn(p4), cpsmidinn(p4), 0, 1
+  aF moogladder aS, 900, 0.2
+  outch 1, aF, 2, aF
+endin
+CLIPUI1
+0
+0
+0
+
+0
+0
+
+0
+0
+0
+
+0
+0
+
+0
+0
+0
+
+0
+0
+
+ORCHESTRA1
+0
+
+CAWSCORE1
+0
+0
+0
+VST3
+0 2
+0
+
+0
+
+0
+0 2
+0
+
+0
+
+0
+0 2
+0
+
+0
+
+0
+VSTIN2
+0
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+VSTINRX1
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+VSTOUTW1
+0
+0
+0
+VSTCH1
+0
+0 0 0 0 0 0 0 0 
+0
+0 0 0 0 0 0 0 0 
+0
+0 0 0 0 0 0 0 0 
+VSTROUTE1
+0
+
+0
+
+0
+
+VSTCID1
+0
+
+0
+
+0
+
+AUTOSAVE1 0 5
+MASTER1 1
+EXPORT1 2 24 320
+RENDERMODE1 0
+EXPORTRANGE1 0 0
+EXTENS1 0 0 0 0
+UIFONT1 17
+VSTPARAMS1
+0
+0
+0
+FFMPEG1
+0
+
+LOOP1 0 0 0
+AUDIO1
+1
+0
+
+0 1 0 1 0 0
+1
+0
+
+0 1 0 1 0 0
+1
+0
+
+0 1 0 1 0 0
+AUDIOR1
+1
+0 0
+1
+0 0
+1
+0 0
+VSTSTATE1
+0
+
+0
+
+0
+
+TRACKV1
+1
+1
+1
+MASTERFX1
+0 0
+
+0
+
+0
+
+0
+
+0 0
+
+0
+
+0
+
+0
+
+0 0
+
+0
+
+0
+
+0
+
+0 0
+
+0
+
+0
+
+0
+
+0 0
+
+0
+
+0
+
+0
+
+0 0
+
+0
+
+0
+
+0
+
+0 0
+
+0
+
+0
+
+0
+
+0 0
+
+0
+
+0
+
+0
+
+FREEZE1
+0 0
+
+0 0
+0 0
+
+0 0
+0 0
+
+0 0
+VSTCHANS1
+0
+0
+0
+VSTSYNC1
+0
+0
+0
+VSTBYPASS1
+0
+0
+0
+CTRL1
+0 0 100 0
+0 0 100 0
+0 0 100 0

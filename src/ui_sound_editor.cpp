@@ -1272,7 +1272,7 @@ void drawSoundEditors() {
             // keyboard: only while this window has the focus and no text box is being edited
             ImGuiIO& io = ImGui::GetIO();
             if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && !io.WantTextInput) g_sndFocusSeen = true;
-            if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && !io.WantTextInput) {
+            if (!g_vctlKeys && ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && !io.WantTextInput) {
                 if (io.KeyCtrl && !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Z, false)) doUndo(e, false);
                 if (io.KeyCtrl && io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Z, false)) doUndo(e, true);   // the same redo shortcut the project uses
                 if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Y, false)) doUndo(e, true);

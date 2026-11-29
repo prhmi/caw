@@ -887,6 +887,8 @@ struct Renderer {
                 {
                     const auto yz = t.scoreAutoYSize.find(a.first);
                     au.ysize = yz == t.scoreAutoYSize.end() ? 1.0 : std::min(400, std::max(50, yz->second)) / 100.0;
+                    // graph / controller tracks: the track's own Y size scales ALL its lines at once
+                    if (t.kind == 2 || t.kind == 8) au.ysize *= std::min(400, std::max(50, t.scoreYSize)) / 100.0;
                 }
                 if (t.kind == 2) {
                     au.graph = true;
@@ -1068,7 +1070,13 @@ struct Renderer {
     double labelArea() const { return detailed ? 24.0 : 12.0; }
     double contentH(const RLane& l) const { return l.axis ? 62.0 : 44.0; }
     double rowExtra(const RLane& l) const { return (detailed ? 12.0 : 0.0) + (l.dyn ? 11.0 : 0.0); }
-    double graphicRowH(const RLane& l) const { return labelArea() + contentH(l) + rowExtra(l); }
+    double graphicRowH(const RLane& l) const { return labelArea() + contentH(l) * laneYScale(l) + rowExtra(l); }
+    // a sample track's Y size (score menu, 50..400 %): the tallest one of the lane's sample tracks
+    static double laneYScale(const RLane& l) {
+        int pct = 0;
+        for (const Track* t : l.tracks) if (t && t->kind == 7) pct = std::max(pct, t->scoreYSize);
+        return pct > 0 ? std::min(4.0, std::max(0.5, pct / 100.0)) : 1.0;
+    }
     size_t rowCount(const RLane& l) const { return graphOnly(l) ? 0 : std::max<size_t>(1, l.rowKeys.size()); }
     double spectrumH() const { return detailed ? 100.0 : 66.0; }
     static bool hasItems(const RLane& l, int pos) { for (const ScoreItem& it : l.items) if (it.pos == pos) return true; return false; }
@@ -1670,7 +1678,7 @@ struct Renderer {
                 yAfterBody = y + laneHeight(ln) - stripsH(ln) - itemBand(ln);
             } else {
                 const size_t rows = rowCount(ln);
-                const double rh = graphicRowH(ln), ch = contentH(ln);
+                const double rh = graphicRowH(ln), ch = contentH(ln) * laneYScale(ln);
                 bandTop = y + labelArea(); bandBot = y + rows * rh - (detailed ? 18 : 6);
                 for (size_t r = 0; r < rows; ++r) {
                     const std::string rowName = r < ln.rowNames.size() ? ln.rowNames[r] : std::string();
@@ -2660,4 +2668,12 @@ std::vector<ScoreLaneInfo> scoreLaneSummary(const Project& p) {
         out.push_back(std::move(info));
     }
     return out;
+}
+
+ScoreTimeAxis scoreOverviewAxis(const Project& p) {
+    ScoreTimeAxis a;
+    a.end = projectEnd(p);
+    a.left = 200.0;            // Renderer::L
+    a.right = 1500.0 - 50.0;   // Renderer::W - Renderer::R (the overview is laid out at the page width)
+    return a;
 }

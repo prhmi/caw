@@ -1,4 +1,9 @@
 #include "app_shared.h"
+#include "sample_recorder.h"
+#include "key_commands.h"
+#include "engine_midi.h"
+#include "patch_activity.h"
+#include "score_svg.h"
 #include <mutex>
 #include <ctime>
 #include <vector>
@@ -66,6 +71,7 @@ LogLine classifyLog(const std::string& text) {
 void pushLog(LogLine&& l) {
     g_log.push_back(std::move(l));
     if (g_log.size() > 5000) {
+        g_logSel.clear();
         g_log.erase(g_log.begin(), g_log.begin() + 1000);
         if (g_scErrorLogIndex >= 0) {
             if (g_scErrorLogIndex < 1000) g_scErrorLogIndex = -1;
@@ -226,72 +232,1098 @@ void drawScoreMarkList(const char* idPrefix, std::vector<ScoreMark>& list, bool 
     (void)idPrefix;
 }
 #include "app.h"
-void drawScoreRoutingMap() {
-    struct Route { std::string from, to; bool toMaster; };
-    std::vector<Route> routes;
-    std::set<std::pair<std::string, std::string>> codeRoutes;
-    const std::regex sendRe(R"re(\bcawsa\s+"([^"]+)")re");
-    const std::regex receiveRe(R"re(\bcawra\s+"([^"]+)")re");
-    auto destination = [&](const std::string& bus) {
-        for (const Track& other : g_proj.tracks)
-            if (other.kind == 4 && vstlang::busName(other) == bus) return std::string("VSTe: ") + other.name;
-        return std::string("BUS: ") + bus;
+// ---- Score > Map score: a PATCH SHEET of the project. Every track that sends or receives something
+// to / from ANOTHER track is a module; every connection is a cable from an output jack to an input
+// jack. Connections inside one track are ignored. Found by reading each clip's code:
+//   audio  : Csound cawbsend / cawbrecv, cawsa, cawra · PD [caws~] / [cawr~] · SC ~cawbsend / ~cawbrecv ·
+//            sample tracks (smp_<name>) · VSTe audio inputs
+//   number : Csound caws / cawr · PD [s $0-caws-x] / [r $0-cawr-x] · SC "CAWS x" / ~cawr[\x]
+//   MIDI   : engine MIDI out (midiout, [noteout], ~cawmidi), controller tracks -> VST tracks (midi = routing)
+//            and engine MIDI in (massign, [notein], ~cawmidiin)
+//   keys   : controller tracks with key events -> sensekey / [r caw-key] / ~cawkey
+namespace patchmap {
+enum Kind { Audio, Number, Midi, Keys };
+struct Jack { int kind; std::string name; };
+struct Module { int trackId; std::string title, tag; std::vector<Jack> ins, outs; };
+struct Cable { int from, to; Jack jack; std::string key; int srcKind = 0; };   // module indexes; key = the activity name (the real bus / number)
+
+static uint32_t& patchRgb() { static uint32_t v = 0x000000u; return v; }
+static uint32_t& paperRgb() { static uint32_t v = 0xFFFFFFu; return v; }
+static uint32_t& liveRgb() { static uint32_t v = 0xED8026u; return v; }   // the Live light (default CAW orange)
+static ImU32 liveCol(int alpha = 255) { const uint32_t c = liveRgb(); return IM_COL32((c >> 16) & 255, (c >> 8) & 255, c & 255, alpha); }
+static std::string settingsFile() { const std::string h = plat::getEnv(plat::isWindows ? "USERPROFILE" : "HOME"); return h.empty() ? h : h + "/.caw_patchmap"; }
+static void loadColors() { static bool done = false; if (done) return; done = true; std::ifstream in(settingsFile()); unsigned a, b, c; if (in >> std::hex >> a >> b) { patchRgb() = a; paperRgb() = b; if (in >> c) liveRgb() = c; } }
+static void saveColors() { std::ofstream out(settingsFile(), std::ios::trunc); out << std::hex << patchRgb() << ' ' << paperRgb() << ' ' << liveRgb() << '\n'; }
+
+static std::string readPdPatch(const Clip& c) {
+    const std::string& k = c.code;
+    if (k.size() < 4 || k.substr(k.size() - 3) != ".pd") return {};
+    const std::string path = k.find(':') == std::string::npos && !g_projectPath.empty()
+        ? (std::filesystem::u8path(g_projectPath).parent_path() / std::filesystem::u8path(k)).u8string() : k;
+    std::ifstream in(std::filesystem::u8path(path), std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+static std::string stripComments(const std::string& code, const char* mark) {
+    std::string out; std::istringstream in(code); std::string l;
+    while (std::getline(in, l)) { const size_t p = l.find(mark); if (p != std::string::npos) l.erase(p); out += l; out += '\n'; }
+    return out;
+}
+static void scan(const std::string& text, const std::regex& re, int kind, std::vector<Jack>& into) {
+    for (std::sregex_iterator it(text.begin(), text.end(), re), end; it != end; ++it)
+        into.push_back({kind, it->size() > 1 && (*it)[1].matched ? (*it)[1].str() : std::string()});
+}
+static void addUnique(std::vector<Jack>& v, const Jack& j) {
+    for (const Jack& x : v) if (x.kind == j.kind && x.name == j.name) return;
+    v.push_back(j);
+}
+
+static void build(std::vector<Module>& mods, std::vector<Cable>& cables) {
+    mods.clear(); cables.clear();
+    struct Raw { std::vector<Jack> ins, outs; bool midiOutToEngines = false; };
+    std::vector<Raw> raw(g_proj.tracks.size());
+    // Csound
+    static const std::regex csHubOut(R"re(\bcaws\s+[^;\n]+,\s*"([^"]+)")re"), csHubIn(R"re(\bcawr\s+"([^"]+)")re");
+    static const std::regex csBusOut(R"re(\bcawbsend\s+"([^"]+)")re"), csBusIn(R"re(\bcawbrecv\s+"([^"]+)")re");
+    static const std::regex csVstOut(R"re(\bcawsa\s+"([^"]+)")re"), csVstIn(R"re(\bcawra\s+"([^"]+)")re");
+    static const std::regex csMidiOut(R"re(\b(midiout|midiout_i|noteondur2?|noteon|noteoff|midion2?|outkc|outic|outkc14|outic14|outkpb|outipb|outkat|outiat|outkpc|outipc|outkpat|outipat)\b)re");
+    static const std::regex csMidiIn(R"re(\b(massign|notnum|veloc|ctrl7|ctrl14|ctrl21|midiin|midictrl|pchbend|aftouch|polyaft|cpsmidi|ampmidi|midinoteon\w*|initc7)\b)re");
+    static const std::regex csKeyIn(R"re(\bsensekey\b)re");
+    // Pure Data (the saved patch)
+    static const std::regex pdHubOut(R"re((?:^|\s)(?:s|send)\s+\\?\$0-caws-([A-Za-z0-9_-]+))re"), pdHubIn(R"re((?:^|\s)(?:r|receive)\s+\\?\$0-cawr-([A-Za-z0-9_-]+))re");
+    static const std::regex pdBusOut(R"re(\bcaws~\s+([A-Za-z0-9_-]+))re"), pdBusIn(R"re(\bcawr~\s+([A-Za-z0-9_-]+))re");
+    static const std::regex pdMidiOut(R"re(\b(noteout|ctlout|bendout|pgmout|touchout|polytouchout|midiout)\b)re");
+    static const std::regex pdMidiIn(R"re(\b(notein|ctlin|bendin|pgmin|touchin|polytouchin|midiin)\b)re");
+    static const std::regex pdKeyIn(R"re((?:r|receive)\s+caw-key)re");
+    // SuperCollider
+    static const std::regex scHubOut(R"re("CAWS\s+([A-Za-z0-9_/-]+))re"), scHubIn(R"re(~cawr\s*\[\s*\\([A-Za-z0-9_]+))re");
+    static const std::regex scBusOut(R"re(~cawbsend\.\(\s*"([^"]+)")re"), scBusIn(R"re(~cawbrecv\.\(\s*"([^"]+)")re");
+    static const std::regex scMidiOut(R"re(~cawmidi\b(?!in))re"), scMidiIn(R"re(~caw(midiin|noteon|noteoff|cc|ccval)\b)re");
+    static const std::regex scKeyIn(R"re(~cawkey\b)re");
+    for (size_t ti = 0; ti < g_proj.tracks.size(); ++ti) {
+        const Track& t = g_proj.tracks[ti];
+        Raw& r = raw[ti];
+        std::vector<Jack> o, in;
+        for (const Clip& c : t.clips) {
+            if (t.kind == 0) {
+                const std::string code = stripComments(c.code, ";");
+                scan(code, csHubOut, Number, o); scan(code, csHubIn, Number, in);
+                scan(code, csBusOut, Audio, o); scan(code, csBusIn, Audio, in);
+                for (std::sregex_iterator it(code.begin(), code.end(), csVstOut), e; it != e; ++it) o.push_back({Audio, "vste:" + (*it)[1].str()});
+                for (std::sregex_iterator it(code.begin(), code.end(), csVstIn), e; it != e; ++it) in.push_back({Audio, "vstbus:" + (*it)[1].str()});
+                if (std::regex_search(code, csMidiOut)) o.push_back({Midi, ""});
+                if (std::regex_search(code, csMidiIn)) in.push_back({Midi, ""});
+                if (std::regex_search(code, csKeyIn)) in.push_back({Keys, ""});
+            } else if (t.kind == 6) {
+                const std::string pd = readPdPatch(c);
+                scan(pd, pdHubOut, Number, o); scan(pd, pdHubIn, Number, in);
+                scan(pd, pdBusOut, Audio, o); scan(pd, pdBusIn, Audio, in);
+                if (std::regex_search(pd, pdMidiOut)) o.push_back({Midi, ""});
+                if (std::regex_search(pd, pdMidiIn)) in.push_back({Midi, ""});
+                if (std::regex_search(pd, pdKeyIn)) in.push_back({Keys, ""});
+            } else if (t.kind == 5) {
+                const std::string code = stripComments(c.code, "//");
+                scan(code, scHubOut, Number, o); scan(code, scHubIn, Number, in);
+                scan(code, scBusOut, Audio, o); scan(code, scBusIn, Audio, in);
+                if (std::regex_search(code, scMidiOut)) o.push_back({Midi, ""});
+                if (std::regex_search(code, scMidiIn)) in.push_back({Midi, ""});
+                if (std::regex_search(code, scKeyIn)) in.push_back({Keys, ""});
+            }
+        }
+        if (t.kind == 7 && !t.clips.empty()) o.push_back({Audio, "smp_" + vstlang::cleanBus(t.name)});
+        if (t.kind == 8) {
+            bool notes = false, keysEv = false;
+            for (const Track::CtrlEvent& e : t.ctrlEvents) { if (e.type == 0x100) keysEv = true; else notes = true; }
+            if (notes || !t.automation.empty()) { o.push_back({Midi, ""}); r.midiOutToEngines = true; }
+            if (keysEv) o.push_back({Keys, ""});
+        }
+        if (t.kind == 3 || t.kind == 4) {
+            if (cawmidi::parse(t.id, t.kind == 3, t.vstRouteCode).channels) in.push_back({Midi, ""});
+            o.push_back({Audio, "vstbus:" + vstlang::busName(t)});   // what cawra reads
+            in.push_back({Audio, "vste:" + vstlang::busName(t)});    // what cawsa sends to
+            if (t.kind == 4) for (const auto& vi : t.vstInputs)
+                if (vi.on && vi.mode != 2 && !vi.name.empty()) in.push_back({Audio, "src:" + vi.name});
+        }
+        for (const Jack& j : o) addUnique(r.outs, j);
+        for (const Jack& j : in) addUnique(r.ins, j);
+    }
+    // VSTe inputs name a source track: that track has the matching output
+    for (size_t ti = 0; ti < g_proj.tracks.size(); ++ti) addUnique(raw[ti].outs, {Audio, "src:" + g_proj.tracks[ti].name});
+    // connect: same kind + name, different tracks. MIDI: any sender to any receiver, but engine MIDI
+    // out never feeds an engine (CAW's one MIDI path) - only VST tracks; controllers feed everything.
+    std::vector<int> modOf(g_proj.tracks.size(), -1);
+    auto mod = [&](size_t ti) {
+        if (modOf[ti] < 0) {
+            const Track& t = g_proj.tracks[ti];
+            static const char* tags[] = {"CSD", "MRK", "GRF", "VSTi", "VSTe", "SC", "PD", "SMP", "CTL"};
+            Module m; m.trackId = t.id; m.title = t.name; m.tag = tags[std::min(8, std::max(0, t.kind))];
+            mods.push_back(std::move(m));
+            modOf[ti] = (int)mods.size() - 1;
+        }
+        return modOf[ti];
     };
+    for (size_t a = 0; a < raw.size(); ++a)
+        for (const Jack& out : raw[a].outs)
+            for (size_t b = 0; b < raw.size(); ++b) {
+                if (a == b) continue;   // inside one track: not drawn
+                for (const Jack& in : raw[b].ins) {
+                    if (in.kind != out.kind || in.name != out.name) continue;
+                    if (out.kind == Midi) {
+                        const int kb = g_proj.tracks[b].kind;
+                        if (!(kb == 3 || kb == 4) && !raw[a].midiOutToEngines) continue;
+                    }
+                    const int ma = mod(a), mb = mod(b);
+                    std::string label = out.name;
+                    for (const char* pre : {"vste:", "vstbus:", "src:"}) if (label.rfind(pre, 0) == 0) label = label.substr(std::strlen(pre));
+                    if (out.name.rfind("src:", 0) == 0 || out.name.rfind("vste:", 0) == 0) label = "audio in";
+                    const Jack j{out.kind, label};
+                    addUnique(mods[(size_t)ma].outs, j);
+                    addUnique(mods[(size_t)mb].ins, j);
+                    Cable cb; cb.from = ma; cb.to = mb; cb.jack = j; cb.srcKind = g_proj.tracks[a].kind;
+                    // the name the bridge reports its activity under
+                    if (out.kind == Audio) {
+                        // cawsa / cawra and VSTe inputs run inside the engines, not on a CAW bus: they
+                        // pulse while the transport plays (key "@play"); the CAW buses report real signal.
+                        if (out.name.rfind("vste:", 0) == 0 || out.name.rfind("vstbus:", 0) == 0 || out.name.rfind("src:", 0) == 0) cb.key = "@play";
+                        else cb.key = out.name;
+                    } else if (out.kind == Number) cb.key = out.name;
+                    cables.push_back(cb);
+                }
+            }
+}
+
+// Is a track active NOW (Live): the transport plays and the playhead is inside one of its (unmuted)
+// clips, or - for controller tracks - between its first and last event / lane point. Muted / not
+// soloed tracks are never active. A connection animates only while BOTH ends are active.
+static bool trackActiveNow(int trackId) {
+    if (!g_timelineRun) return false;
+    bool anySolo = false;
+    for (const Track& t : g_proj.tracks) if (t.solo && !t.muted) anySolo = true;
     for (const Track& t : g_proj.tracks) {
-        if (t.kind == 0) {
-            for (const Clip& clip : t.clips) {
-                std::istringstream lines(clip.code);
-                std::string line;
-                while (std::getline(lines, line)) {
-                    const size_t semicolon = line.find(';');
-                    if (semicolon != std::string::npos) line.erase(semicolon);
-                    std::smatch match;
-                    const std::string clipName = "Csound: " + clip.name;
-                    if (std::regex_search(line, match, sendRe))
-                        codeRoutes.insert({clipName, destination(match[1].str())});
-                    if (std::regex_search(line, match, receiveRe))
-                        codeRoutes.insert({"BUS: " + match[1].str(), clipName});
+        if (t.id != trackId) continue;
+        if (t.muted || (anySolo && !t.solo)) return false;
+        const double p = g_play;
+        for (const Clip& c : t.clips) if (!c.muted && p >= c.start && p < c.start + c.dur) return true;
+        for (const MidiClip& m : t.midiClips) if (!m.muted && p >= m.start && p < m.start + m.dur) return true;
+        if (t.kind == 8) {
+            for (const Track::CtrlEvent& e : t.ctrlEvents) if (p >= e.t && p < e.t + std::max(0.15, e.dur)) return true;
+            for (const auto& kv : t.automation) if (!kv.second.empty() && p >= kv.second.front().t && p <= kv.second.back().t) return true;
+        }
+        if (t.kind == 3 || t.kind == 4) return true;   // a VST track sounds while the engine plays (its notes / inputs decide the rest)
+        return false;
+    }
+    return false;
+}
+
+static const char* kindName(int k) { return k == Audio ? "audio" : k == Number ? "number" : k == Midi ? "MIDI" : "keys"; }
+static std::string jackLabel(const Jack& j) { return j.name.empty() ? std::string(kindName(j.kind)) : j.name; }
+
+// a cable: a sagging curve from jack to jack, its line style tells the kind
+static void cable(ImDrawList* dl, ImVec2 a, ImVec2 b, int kind, ImU32 col, float k) {
+    const float dist = std::sqrt((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y));
+    const float sag = 25.f * k + dist * 0.18f;
+    const ImVec2 c1(a.x + std::max(30.f * k, (b.x - a.x) * 0.3f), a.y + sag), c2(b.x - std::max(30.f * k, (b.x - a.x) * 0.3f), b.y + sag);
+    std::vector<ImVec2> pts;
+    for (int i = 0; i <= 48; ++i) {
+        const float t = i / 48.f, u = 1.f - t;
+        pts.push_back(ImVec2(u * u * u * a.x + 3 * u * u * t * c1.x + 3 * u * t * t * c2.x + t * t * t * b.x,
+                             u * u * u * a.y + 3 * u * u * t * c1.y + 3 * u * t * t * c2.y + t * t * t * b.y));
+    }
+    const float w = (kind == Audio ? 3.f : 2.f) * k;
+    if (kind == Audio) { dl->AddPolyline(pts.data(), (int)pts.size(), col, 0, w); return; }
+    // dashed (number), dotted (MIDI), dash-dot (keys): walk along the curve
+    const float on = kind == Number ? 9.f * k : kind == Midi ? 2.5f * k : 9.f * k, off = kind == Number ? 6.f * k : 5.f * k;
+    float acc = 0.f; bool draw = true; int phase = 0;
+    for (size_t i = 1; i < pts.size(); ++i) {
+        const ImVec2 p = pts[i - 1], q = pts[i];
+        const float seg = std::sqrt((q.x - p.x) * (q.x - p.x) + (q.y - p.y) * (q.y - p.y));
+        if (draw) dl->AddLine(p, q, col, w);
+        acc += seg;
+        const float len = draw ? (kind == Keys && phase % 2 ? 2.5f * k : on) : off;
+        if (acc >= len) { acc = 0.f; draw = !draw; if (draw) ++phase; }
+    }
+}
+}  // namespace patchmap
+
+// ---- the SCHEMATIC view: a signal-flow diagram of the PIECE.
+//   blocks   one per track, drawn by ROLE:
+//              source    (makes sound, no audio in)          - a box with an oscillator symbol
+//              processor (audio in -> audio out)             - a box with a filter / effect symbol
+//              control   (sends data only: numbers / MIDI / keys, no sound) - a rounded box, dashed
+//              sink      (sounds, receives data / audio)     - a box with a speaker symbol at its output
+//            each block carries: engine, clip count, the time it plays (first - last clip), and a
+//            line of what it does (the first comment of its first clip)
+//   wires    audio = thick, double line (a signal); data = thin single line; the WEIGHT is drawn as
+//            the line width: how many clips use the connection x how long it is used in the piece
+//   master   every block that sounds feeds the MASTER bus on the right edge (a vertical bus bar)
+//   time     a strip under every block: where in the piece it is active (0 .. project end)
+namespace schem {
+struct Info { int role = 0; std::string engine, what; int clips = 0; double t0 = 0, t1 = 0; bool sounds = false; };
+enum { Source, Processor, Control, Sink };
+static Info info(const patchmap::Module& m, const std::vector<patchmap::Cable>& cables, size_t idx) {
+    Info in;
+    const Track* t = nullptr;
+    for (const Track& x : g_proj.tracks) if (x.id == m.trackId) t = &x;
+    if (!t) return in;
+    static const char* engines[] = {"Csound", "marker", "graph", "VST instrument", "VST effect", "SuperCollider", "Pure Data", "sample", "controller"};
+    in.engine = engines[std::min(8, std::max(0, t->kind))];
+    in.clips = (int)t->clips.size();
+    in.t0 = 1e18; in.t1 = 0;
+    for (const Clip& c : t->clips) { in.t0 = std::min(in.t0, c.start); in.t1 = std::max(in.t1, c.start + c.dur); }
+    for (const Track::CtrlEvent& e : t->ctrlEvents) { in.t0 = std::min(in.t0, e.t); in.t1 = std::max(in.t1, e.t + e.dur); }
+    for (const auto& kv : t->automation) if (!kv.second.empty()) { in.t0 = std::min(in.t0, kv.second.front().t); in.t1 = std::max(in.t1, kv.second.back().t); }
+    if (in.t0 > in.t1) in.t0 = in.t1 = 0;
+    if (!t->clips.empty()) {   // the first comment line of the first clip: what the block does
+        std::istringstream ls(t->clips.front().code); std::string l;
+        while (std::getline(ls, l)) {
+            size_t p = l.find_first_not_of(" \t");
+            if (p == std::string::npos) continue;
+            if (l.compare(p, 1, ";") == 0 || l.compare(p, 2, "//") == 0 || l.compare(p, 1, "#") == 0) {
+                p = l.find_first_not_of(" \t;/#", p);
+                if (p != std::string::npos) { in.what = l.substr(p); break; }
+            } else if (l.find('(') != 0 && l.find(".pd") == std::string::npos) break;
+        }
+        if (in.what.empty() && t->kind == 6) in.what = "patch " + t->clips.front().code;
+    }
+    if (t->kind == 8) in.what = std::to_string(t->ctrlEvents.size()) + " events, " + std::to_string(t->automation.size()) + " lanes";
+    bool audioIn = false, audioOut = false, dataOut = false;
+    for (const auto& c : cables) {
+        if (c.to == (int)idx && c.jack.kind == patchmap::Audio) audioIn = true;
+        if (c.from == (int)idx && c.jack.kind == patchmap::Audio) audioOut = true;
+        if (c.from == (int)idx && c.jack.kind != patchmap::Audio) dataOut = true;
+    }
+    // does it make sound of its own? (an out / dac / Out / the track kinds that always sound)
+    bool own = t->kind == 3 || t->kind == 4 || t->kind == 7;
+    for (const Clip& c : t->clips) {
+        const std::string& k = c.code;
+        if (k.find("outch") != std::string::npos || k.find("\nout ") != std::string::npos || k.find(" outs ") != std::string::npos ||
+            k.find(".play") != std::string::npos || k.find(".pd") != std::string::npos) own = true;
+        if (t->kind == 5 && k.find("Silent.ar") != std::string::npos && k.find("~cawbsend") != std::string::npos && k.find("SinOsc") == std::string::npos) own = false;
+    }
+    if (t->kind == 0) for (const std::string& ip : g_proj.instrPool) if (ip.find("outch") != std::string::npos) {
+        for (const Clip& c : t->clips) if (c.code.find("event") != std::string::npos || c.code.find("schedule") != std::string::npos) own = true;
+    }
+    in.sounds = own;
+    if (!own && (dataOut || audioOut) && !audioIn) in.role = audioOut ? Source : Control;
+    else if (audioIn && (audioOut || own)) in.role = Processor;
+    else if (own && !audioIn && !audioOut) in.role = (dataOut ? Source : Sink);
+    else in.role = audioOut ? Source : (own ? Sink : Control);
+    if (t->kind == 8) in.role = Control;
+    return in;
+}
+// how heavy a connection is in the piece: the time both ends play together, relative to the piece
+static double weight(const Info& a, const Info& b, double end) {
+    const double ov = std::max(0.0, std::min(a.t1, b.t1) - std::max(a.t0, b.t0));
+    return end > 0 ? std::min(1.0, ov / end) : 0.0;
+}
+}  // namespace schem
+
+// ---- the SCHEMATIC: the project drawn like an electronics schematic (Moog style). Every track is a
+// circuit STAGE (U1, U2 ...) built from component symbols for what its code really does - oscillator,
+// noise, VCA (envelope), filter (RC), delay, reverb, sequencer / clock, LFO, MIDI in. Connections between
+// tracks run on RAILS above the stages: audio = a wire, a NUMBER link = a resistor (R1 ..), MIDI = a
+// capacitor (C1 ..), keys = a diode (D1 ..), each with its name and value (% of the piece it is used).
+// Everything that sounds goes to the OUT bus and the terminal strip (MASTER L / R, GROUND); generators
+// and filter capacitors have ground symbols. A frame, a title block and notes close the sheet.
+namespace sch {
+enum Kind { Midi, Seq, Lfo, Osc, Noise, Vca, Filt, Dly, Rev, Box };
+struct Stage { int kind; std::string op; };
+static bool has(const std::string& code, const char* w) {
+    for (size_t p = code.find(w); p != std::string::npos; p = code.find(w, p + 1)) {
+        const size_t e = p + std::strlen(w);
+        const bool l = p == 0 || !(std::isalnum((unsigned char)code[p - 1]) || code[p - 1] == '_');
+        const bool r = e >= code.size() || !(std::isalnum((unsigned char)code[e]) || code[e] == '_');
+        if (l && r) return true;
+    }
+    return false;
+}
+// the stages of a track, from its clips (and the pool instruments they start) and its PD patch
+static std::vector<Stage> stages(const Track& t) {
+    std::string code;
+    for (const Clip& c : t.clips) {
+        code += c.code + "\n";
+        if (t.kind == 6) code += patchmap::readPdPatch(c);
+    }
+    for (const std::string& ip : g_proj.instrPool) {
+        const size_t a = ip.find("instr "); if (a == std::string::npos) continue;
+        std::string name = ip.substr(a + 6); name = name.substr(0, name.find_first_of(" \t\r\n"));
+        if (!name.empty() && code.find("\"" + name + "\"") != std::string::npos) code += ip + "\n";
+    }
+    struct Cat { int kind; std::vector<const char*> words; };
+    static const std::vector<Cat> cats = {
+        {Midi, {"midiin", "massign", "notnum", "ctrl7", "notein", "ctlin", "cawnoteon", "cawmidiin"}},
+        {Seq, {"metro", "changed2", "schedule", "Routine", "Pbind", "Impulse", "seq", "cawRun", "event"}},
+        {Lfo, {"lfo", "LFNoise0", "LFNoise1", "LFNoise2", "jspline", "randi", "sensekey", "cawkey"}},
+        {Osc, {"oscili", "oscil", "poscil", "vco2", "vco", "foscili", "foscil", "pluck", "buzz", "gbuzz", "SinOsc", "Saw", "Pulse", "LFTri", "LFSaw", "osc~", "phasor~", "Blip"}},
+        {Noise, {"noise", "rand", "PinkNoise", "WhiteNoise", "BrownNoise", "Dust", "noise~"}},
+        {Vca, {"linseg", "expseg", "expsegr", "linen", "madsr", "adsr", "EnvGen", "Decay2", "Decay", "line~", "vline~", "Env"}},
+        {Filt, {"moogladder", "tone", "atone", "butlp", "buthp", "butbp", "lowpass2", "reson", "LPF", "HPF", "BPF", "RLPF", "Ringz", "lop~", "hip~", "bp~", "vcf~"}},
+        {Dly, {"vdelay3", "vdelay", "delay", "delayr", "delwrite", "DelayN", "DelayL", "CombN", "CombL", "AllpassN", "delwrite~"}},
+        {Rev, {"reverbsc", "freeverb", "reverb", "FreeVerb", "GVerb", "JPverb"}},
+    };
+    std::vector<Stage> out;
+    for (const Cat& c : cats)
+        for (const char* w : c.words) if (has(code, w)) { out.push_back({c.kind, w}); break; }
+    if (t.kind == 3 || t.kind == 4) out.push_back({Box, t.kind == 3 ? "VSTi" : "VSTe"});
+    if (t.kind == 7) out.push_back({Box, "SAMPLE"});
+    if (out.empty()) out.push_back({Box, t.kind == 8 ? "CTRL" : "U"});
+    return out;
+}
+}  // namespace sch
+
+static void drawSchematic(ImDrawList* dl, const std::vector<patchmap::Module>& mods, const std::vector<patchmap::Cable>& cables,
+                          ImVec2 o, float W, float top, ImU32 ink, ImU32 paper, bool live, float& outH) {
+    using namespace patchmap;
+    const size_t n = mods.size();
+    const ImU32 hot = patchmap::liveCol();
+    const float lw = S(1.3f);                       // the pen
+    ImFont* font = ImGui::GetFont();
+    const float fs = ImGui::GetFontSize() * 0.78f;  // schematic lettering: small caps-like
+    auto txt = [&](ImVec2 p, ImU32 c, const std::string& t, int anchor = 0) {
+        const ImVec2 sz = font->CalcTextSizeA(fs, FLT_MAX, 0.f, t.c_str());
+        const float x = anchor == 1 ? p.x - sz.x * 0.5f : anchor == 2 ? p.x - sz.x : p.x;
+        dl->AddText(font, fs, ImVec2(x, p.y), c, t.c_str());
+    };
+    auto dot = [&](ImVec2 p, ImU32 c) { dl->AddCircleFilled(p, S(2.8f), c); };
+    auto ground = [&](ImVec2 p, ImU32 c) {   // the earth symbol hanging from p
+        dl->AddLine(p, ImVec2(p.x, p.y + S(8)), c, lw);
+        for (int k = 0; k < 3; ++k) dl->AddLine(ImVec2(p.x - S(8) + k * S(2.6f), p.y + S(8) + k * S(3)), ImVec2(p.x + S(8) - k * S(2.6f), p.y + S(8) + k * S(3)), c, lw);
+    };
+    auto resistor = [&](ImVec2 a, ImVec2 b, ImU32 c) {   // a zigzag between a and b (vertical or horizontal)
+        const bool v = std::fabs(b.y - a.y) > std::fabs(b.x - a.x);
+        const float len = v ? b.y - a.y : b.x - a.x;
+        const float z0 = len * 0.3f, z1 = len * 0.7f;
+        ImVec2 pts[10]; int k = 0;
+        pts[k++] = a;
+        auto P = [&](float u, float w) { return v ? ImVec2(a.x + w, a.y + u) : ImVec2(a.x + u, a.y + w); };
+        pts[k++] = P(z0, 0);
+        for (int q = 0; q < 6; ++q) pts[k++] = P(z0 + (z1 - z0) * (q + 0.5f) / 6.f, (q % 2 ? -1.f : 1.f) * S(4.5f));
+        pts[k++] = P(z1, 0);
+        pts[k++] = b;
+        dl->AddPolyline(pts, k, c, 0, lw);
+    };
+    auto capacitor = [&](ImVec2 a, ImVec2 b, ImU32 c) {   // two plates across a vertical wire
+        const float m = (a.y + b.y) * 0.5f;
+        dl->AddLine(a, ImVec2(a.x, m - S(3)), c, lw); dl->AddLine(ImVec2(a.x, m + S(3)), b, c, lw);
+        dl->AddLine(ImVec2(a.x - S(8), m - S(3)), ImVec2(a.x + S(8), m - S(3)), c, lw * 1.4f);
+        dl->AddLine(ImVec2(a.x - S(8), m + S(3)), ImVec2(a.x + S(8), m + S(3)), c, lw * 1.4f);
+    };
+    auto diode = [&](ImVec2 a, ImVec2 b, ImU32 c) {   // a triangle pointing down onto a bar
+        const float m = (a.y + b.y) * 0.5f;
+        dl->AddLine(a, ImVec2(a.x, m - S(5)), c, lw); dl->AddLine(ImVec2(a.x, m + S(5)), b, c, lw);
+        dl->AddTriangle(ImVec2(a.x - S(6), m - S(5)), ImVec2(a.x + S(6), m - S(5)), ImVec2(a.x, m + S(5)), c, lw);
+        dl->AddLine(ImVec2(a.x - S(6), m + S(5)), ImVec2(a.x + S(6), m + S(5)), c, lw * 1.4f);
+    };
+    // ---- per track: its stages, its info (role, time, what), whether it plays now
+    std::vector<std::vector<sch::Stage>> st(n);
+    std::vector<schem::Info> inf(n);
+    std::vector<bool> act(n, false);
+    double end = 1.0;
+    for (size_t i = 0; i < n; ++i) {
+        for (const Track& t : g_proj.tracks) if (t.id == mods[i].trackId) st[i] = sch::stages(t);
+        inf[i] = schem::info(mods[i], cables, i);
+        end = std::max(end, inf[i].t1);
+        act[i] = live && trackActiveNow(mods[i].trackId);
+    }
+    // ---- live traffic per cable (only while both ends play)
+    static std::vector<float> glow, runT;
+    static std::map<std::string, std::uint64_t> seen;
+    if (glow.size() != cables.size()) { glow.assign(cables.size(), 0.f); runT.assign(cables.size(), -1.f); }
+    const float dt = std::min(0.1f, ImGui::GetIO().DeltaTime);
+    for (size_t ci = 0; ci < cables.size() && live; ++ci) {
+        const Cable& c = cables[ci];
+        const int kind = c.jack.kind;
+        const std::string name = (kind == Midi || kind == Keys) ? std::string() : c.key;
+        if (name == "@play" && g_timelineRun) patchact::hit(0, "@play");
+        if ((kind == Audio || kind == Number) && name.empty()) continue;
+        const std::uint64_t h = patchact::hits(kind, name);
+        std::uint64_t& sv = seen[std::to_string(ci) + "|" + std::to_string(kind) + ":" + name];
+        if (h != sv) { sv = h; if (act[(size_t)c.from] && act[(size_t)c.to]) { glow[ci] = 1.f; if (runT[ci] < 0.f) runT[ci] = 0.f; } }
+        glow[ci] = std::max(0.f, glow[ci] - dt * 2.f);
+    }
+    // ---- layout: one row per track; rails above the components for every incoming link
+    const float leftM = S(130), stageW = S(118), compY = S(0);
+    std::vector<int> railsIn(n, 0);
+    for (const Cable& c : cables) ++railsIn[(size_t)c.to];
+    std::vector<float> rowY(n), rowTop(n), rowH(n);
+    float y = top + S(10), maxRowW = 0.f;
+    for (size_t i = 0; i < n; ++i) {
+        const float railBand = S(16) + S(11) * (float)railsIn[i];
+        rowTop[i] = y;
+        rowY[i] = y + railBand + S(26);          // the signal line of the stage
+        rowH[i] = railBand + S(26) + S(56);
+        y += rowH[i] + S(14);
+        maxRowW = std::max(maxRowW, leftM + stageW * (float)st[i].size() + S(40));
+    }
+    (void)compY;
+    const float chanX = o.x + S(20) + maxRowW + S(20);                  // the right wiring channel
+    const float laneW = S(11);
+    const float busX = chanX + laneW * (float)std::max<size_t>(1, cables.size()) + S(24);   // the OUT bus
+    const float stripX = busX + S(40), stripW = S(130);
+    const float sheetW = std::max(W - S(10), stripX + stripW + S(20) - o.x);
+    const float sheetH = std::max(y - top + S(150), S(380));
+    // the frame
+    dl->AddRect(ImVec2(o.x + S(6), top - S(4)), ImVec2(o.x + sheetW, top + sheetH), ink, 0.f, 0, S(1.8f));
+    // ---- each stage row
+    struct Pin { ImVec2 in, out, ctl; };
+    std::vector<std::vector<Pin>> pins(n);
+    int ic = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const ImU32 col = act[i] ? hot : ink;
+        const float yy = rowY[i];
+        float x = o.x + S(20) + leftM;
+        // designator and name (left column)
+        txt(ImVec2(o.x + S(20), yy - S(22)), col, "U" + std::to_string(i + 1));
+        txt(ImVec2(o.x + S(20), yy - S(8)), col, mods[i].title);
+        txt(ImVec2(o.x + S(20), yy + S(6)), ink, inf[i].engine + " / " + std::to_string(inf[i].clips) + " CLIP" + (inf[i].clips == 1 ? "" : "S"));
+        {   // when it plays, as a tiny ruler
+            const float rx0 = o.x + S(20), rx1 = o.x + S(20) + leftM - S(24), ry = yy + S(24);
+            dl->AddLine(ImVec2(rx0, ry), ImVec2(rx1, ry), ink, S(0.8f));
+            dl->AddLine(ImVec2(rx0 + (rx1 - rx0) * (float)(inf[i].t0 / end), ry), ImVec2(rx0 + (rx1 - rx0) * (float)(inf[i].t1 / end), ry), col, S(3.f));
+            if (live && g_timelineRun) { const float px = rx0 + (rx1 - rx0) * (float)std::min(1.0, g_play / end); dl->AddLine(ImVec2(px, ry - S(4)), ImVec2(px, ry + S(4)), hot, S(1.5f)); }
+        }
+        // the input node of the row
+        const ImVec2 rowIn(x - S(18), yy);
+        dl->AddLine(rowIn, ImVec2(x, yy), col, lw);
+        pins[i].clear();
+        for (size_t k = 0; k < st[i].size(); ++k) {
+            const sch::Stage& sg = st[i][k];
+            const float cx = x + stageW * 0.5f;
+            Pin pin; pin.in = ImVec2(x, yy); pin.out = ImVec2(x + stageW, yy); pin.ctl = ImVec2(cx, yy - S(22));
+            ++ic;
+            std::string des;
+            switch (sg.kind) {
+            case sch::Osc: case sch::Noise: case sch::Lfo: {   // a generator: a circle with its wave, grounded
+                const float r = sg.kind == sch::Lfo ? S(10) : S(13);
+                dl->AddLine(ImVec2(x, yy), ImVec2(cx - r, yy), col, lw);
+                dl->AddCircle(ImVec2(cx, yy), r, col, 24, lw);
+                ImVec2 wv[13];
+                for (int q = 0; q <= 12; ++q) {
+                    const float u = q / 12.f, px = cx - r * 0.65f + r * 1.3f * u;
+                    float py = sg.kind == sch::Osc ? std::sin(u * 6.2831853f) : sg.kind == sch::Lfo ? (u < 0.5f ? 1 - 4 * u : 4 * u - 3) : ((q * 7) % 5 - 2) / 2.f;
+                    wv[q] = ImVec2(px, yy - py * r * 0.42f);
+                }
+                dl->AddPolyline(wv, 13, col, 0, lw);
+                dl->AddLine(ImVec2(cx + r, yy), ImVec2(x + stageW, yy), col, lw);
+                ground(ImVec2(cx, yy + r), ink);
+                des = (sg.kind == sch::Lfo ? "LFO" : sg.kind == sch::Noise ? "N" : "Q") + std::to_string(ic);
+                break;
+            }
+            case sch::Vca: {   // an op-amp triangle, the envelope enters its top pin
+                const float h = S(15);
+                dl->AddLine(ImVec2(x, yy), ImVec2(cx - h, yy), col, lw);
+                dl->AddTriangle(ImVec2(cx - h, yy - h), ImVec2(cx - h, yy + h), ImVec2(cx + h, yy), col, lw);
+                txt(ImVec2(cx - h + S(3), yy - S(10)), col, "-"); txt(ImVec2(cx - h + S(3), yy + S(1)), col, "+");
+                dl->AddLine(ImVec2(cx, yy - h * 0.5f), ImVec2(cx, yy - S(22)), col, lw);
+                pin.ctl = ImVec2(cx, yy - S(22));
+                dl->AddLine(ImVec2(cx + h, yy), ImVec2(x + stageW, yy), col, lw);
+                des = "IC" + std::to_string(ic);
+                break;
+            }
+            case sch::Filt: {  // RC low-pass: a series resistor, a capacitor to ground
+                resistor(ImVec2(x, yy), ImVec2(cx + S(6), yy), col);
+                dl->AddLine(ImVec2(cx + S(6), yy), ImVec2(x + stageW, yy), col, lw);
+                dot(ImVec2(cx + S(18), yy), col);
+                capacitor(ImVec2(cx + S(18), yy), ImVec2(cx + S(18), yy + S(22)), col);
+                ground(ImVec2(cx + S(18), yy + S(22)), ink);
+                dl->AddLine(ImVec2(cx - S(14), yy - S(9)), ImVec2(cx - S(14), yy - S(22)), col, lw);   // the cutoff control (an arrow onto the resistor)
+                dl->AddTriangleFilled(ImVec2(cx - S(14), yy - S(6)), ImVec2(cx - S(17), yy - S(12)), ImVec2(cx - S(11), yy - S(12)), col);
+                pin.ctl = ImVec2(cx - S(14), yy - S(22));
+                des = "R" + std::to_string(ic) + "/C" + std::to_string(ic);
+                break;
+            }
+            case sch::Dly: case sch::Rev: case sch::Seq: case sch::Midi: case sch::Box: default: {   // an IC package (box) with its function
+                const float bw = S(44), bh = S(30);
+                dl->AddLine(ImVec2(x, yy), ImVec2(cx - bw * 0.5f, yy), col, lw);
+                dl->AddRect(ImVec2(cx - bw * 0.5f, yy - bh * 0.5f), ImVec2(cx + bw * 0.5f, yy + bh * 0.5f), col, 0.f, 0, lw);
+                const char* fn = sg.kind == sch::Dly ? "DLY" : sg.kind == sch::Rev ? "REV" : sg.kind == sch::Seq ? "SEQ" : sg.kind == sch::Midi ? "MIDI" : sg.op.c_str();
+                txt(ImVec2(cx, yy - S(7)), col, fn, 1);
+                if (sg.kind == sch::Dly) {   // the feedback path over the box
+                    dl->AddLine(ImVec2(cx + bw * 0.5f + S(6), yy), ImVec2(cx + bw * 0.5f + S(6), yy - bh * 0.5f - S(6)), col, lw);
+                    dl->AddLine(ImVec2(cx + bw * 0.5f + S(6), yy - bh * 0.5f - S(6)), ImVec2(cx - bw * 0.5f - S(6), yy - bh * 0.5f - S(6)), col, lw);
+                    dl->AddLine(ImVec2(cx - bw * 0.5f - S(6), yy - bh * 0.5f - S(6)), ImVec2(cx - bw * 0.5f - S(6), yy), col, lw);
+                    dot(ImVec2(cx + bw * 0.5f + S(6), yy), col); dot(ImVec2(cx - bw * 0.5f - S(6), yy), col);
+                }
+                if (sg.kind == sch::Rev) {   // a spring inside
+                    ImVec2 sp[9]; for (int q = 0; q < 9; ++q) sp[q] = ImVec2(cx - S(14) + q * S(3.5f), yy + S(7) + (q % 2 ? -S(3) : S(3)));
+                    dl->AddPolyline(sp, 9, col, 0, lw);
+                }
+                if (sg.kind == sch::Seq) {   // a clock: a square wave
+                    ImVec2 sq[] = {ImVec2(cx - S(14), yy + S(9)), ImVec2(cx - S(14), yy + S(3)), ImVec2(cx - S(5), yy + S(3)), ImVec2(cx - S(5), yy + S(9)),
+                                   ImVec2(cx + S(4), yy + S(9)), ImVec2(cx + S(4), yy + S(3)), ImVec2(cx + S(13), yy + S(3))};
+                    dl->AddPolyline(sq, 7, col, 0, lw);
+                }
+                if (sg.kind == sch::Midi) {  // the 5-pin socket
+                    for (int q = 0; q < 5; ++q) { const float an = 3.14159f * (0.15f + 0.175f * q); dl->AddCircleFilled(ImVec2(cx + std::cos(an) * S(9), yy + S(10) - std::sin(an) * S(4)), S(1.3f), col); }
+                }
+                dl->AddLine(ImVec2(cx, yy - bh * 0.5f), ImVec2(cx, yy - S(22)), col, lw * 0.8f);
+                pin.ctl = ImVec2(cx, yy - S(22));
+                dl->AddLine(ImVec2(cx + bw * 0.5f, yy), ImVec2(x + stageW, yy), col, lw);
+                des = (sg.kind == sch::Box ? "U" : "IC") + std::to_string(ic);
+                break;
+            }
+            }
+            // reference designator and value (the opcode) under the part, like R12 / 47K
+            txt(ImVec2(cx, yy + S(24)), col, des, 1);
+            txt(ImVec2(cx, yy + S(36)), ink, sg.op, 1);
+            pins[i].push_back(pin);
+            x += stageW;
+        }
+        // the row's output: to the channel, then to the OUT bus when it sounds
+        const ImVec2 rowOut(x, yy);
+        if (inf[i].sounds) {
+            dl->AddLine(rowOut, ImVec2(busX, yy), col, lw);
+            dot(ImVec2(busX, yy), col);
+        } else {
+            dl->AddLine(rowOut, ImVec2(x + S(12), yy), col, lw);
+            dl->AddCircle(ImVec2(x + S(15), yy), S(3), col, 10, lw);   // an open terminal: data only, no sound
+        }
+        pins[i].insert(pins[i].begin(), Pin{rowIn, rowOut, rowIn});   // pins[i][0] = the row's own in / out
+    }
+    // ---- the links between tracks: from the sender's output, through the channel, along a rail above
+    // the receiver, down into its input (audio) or into a control pin through R / C / D (data)
+    std::vector<int> railUsed(n, 0);
+    int rN = 0, cN = 0, dN = 0;
+    for (size_t ci = 0; ci < cables.size(); ++ci) {
+        const Cable& c = cables[ci];
+        const size_t a = (size_t)c.from, b = (size_t)c.to;
+        const bool hotW = live && glow[ci] > 0.08f;
+        const ImU32 col = hotW ? hot : ink;
+        const float lane = chanX + laneW * (float)ci;
+        const ImVec2 from(pins[a][0].out.x, rowY[a]);
+        const float railY = rowTop[b] + S(12) + S(11) * (float)railUsed[b]++;
+        // which pin of the receiver: audio -> the row input; data -> the control pin of the first VCA / filter / box
+        ImVec2 dst = pins[b][0].in;
+        if (c.jack.kind != Audio) {
+            for (size_t k = 1; k < pins[b].size(); ++k) {
+                const int kd = st[b][k - 1].kind;
+                if (kd == sch::Vca || kd == sch::Filt || kd == sch::Seq || kd == sch::Midi || kd == sch::Box || kd == sch::Osc) { dst = pins[b][k].ctl; break; }
+            }
+        }
+        std::vector<ImVec2> path = {from, ImVec2(lane, from.y), ImVec2(lane, railY), ImVec2(dst.x, railY), dst};
+        if (c.jack.kind == Audio) path = {from, ImVec2(lane, from.y), ImVec2(lane, railY), ImVec2(dst.x - S(10), railY), ImVec2(dst.x - S(10), dst.y), dst};
+        // the wire, with the part on its last vertical drop (data)
+        for (size_t k = 1; k + 1 < path.size(); ++k) dl->AddLine(path[k - 1], path[k], col, c.jack.kind == Audio ? lw * 1.6f : lw);
+        dot(ImVec2(lane, from.y), col);
+        dot(ImVec2(lane, railY), col);
+        const ImVec2 p0 = path[path.size() - 2], p1 = path.back();
+        std::string ref;
+        const double wgt = schem::weight(inf[a], inf[b], end);
+        char val[64]; std::snprintf(val, sizeof val, "%s %d%%", jackLabel(c.jack).c_str(), (int)std::lround(wgt * 100.0));
+        if (c.jack.kind == Number) { resistor(p0, p1, col); ref = "R" + std::to_string(++rN); }
+        else if (c.jack.kind == Midi) { capacitor(p0, p1, col); ref = "C" + std::to_string(++cN); }
+        else if (c.jack.kind == Keys) { diode(p0, p1, col); ref = "D" + std::to_string(++dN); }
+        else { dl->AddLine(p0, p1, col, lw * 1.6f); ref = "W" + std::to_string(ci + 1); }
+        dot(p0, col);
+        txt(ImVec2(p0.x + S(8), (p0.y + p1.y) * 0.5f - S(12)), col, ref);
+        txt(ImVec2(p0.x + S(8), (p0.y + p1.y) * 0.5f - S(1)), col, val);
+        // the live pulse along the wire
+        if (live && runT[ci] >= 0.f) {
+            float total = 0.f; for (size_t k = 1; k < path.size(); ++k) total += std::fabs(path[k].x - path[k - 1].x) + std::fabs(path[k].y - path[k - 1].y);
+            float at = runT[ci] * total;
+            ImVec2 q = path.back();
+            for (size_t k = 1; k < path.size(); ++k) {
+                const float l = std::fabs(path[k].x - path[k - 1].x) + std::fabs(path[k].y - path[k - 1].y);
+                if (at <= l) { const float u = l > 0 ? at / l : 0.f; q = ImVec2(path[k - 1].x + (path[k].x - path[k - 1].x) * u, path[k - 1].y + (path[k].y - path[k - 1].y) * u); break; }
+                at -= l;
+            }
+            dl->AddCircleFilled(q, S(6.f), patchmap::liveCol(80));
+            dl->AddCircleFilled(q, S(3.5f), hot);
+            runT[ci] += dt * std::max(0.7f, S(420.f) / std::max(S(40.f), total));
+            if (runT[ci] >= 1.f) runT[ci] = (c.jack.kind == Audio && glow[ci] > 0.3f) ? 0.f : -1.f;
+        }
+    }
+    // ---- the OUT bus and the terminal strip (MASTER L / R, GROUND)
+    const float busTop = top + S(10), busBot = top + sheetH - S(130);
+    dl->AddLine(ImVec2(busX, busTop), ImVec2(busX, std::max(busBot, busTop + S(60))), ink, lw * 2.f);
+    txt(ImVec2(busX + S(4), busTop - S(2)), ink, "OUT BUS");
+    {
+        const float sy = busTop + S(10), rowH2 = S(22);
+        const char* names[] = {"MASTER L", "MASTER R", "GROUND", "+ DSP"};
+        dl->AddRect(ImVec2(stripX, sy), ImVec2(stripX + stripW, sy + rowH2 * 4), ink, 0.f, 0, lw);
+        for (int k = 0; k < 4; ++k) {
+            const float ty = sy + rowH2 * (k + 0.5f);
+            if (k) dl->AddLine(ImVec2(stripX, sy + rowH2 * k), ImVec2(stripX + stripW, sy + rowH2 * k), ink, S(0.8f));
+            dl->AddCircle(ImVec2(stripX + S(10), ty), S(4), ink, 12, lw);
+            txt(ImVec2(stripX + S(22), ty - S(6)), ink, names[k]);
+            txt(ImVec2(stripX + stripW + S(6), ty - S(6)), ink, std::string(1, (char)('A' + k)));
+        }
+        // the bus feeds MASTER L and R
+        dl->AddLine(ImVec2(busX, sy + rowH2 * 0.5f), ImVec2(stripX + S(6), sy + rowH2 * 0.5f), ink, lw);
+        dl->AddLine(ImVec2(busX, sy + rowH2 * 1.5f), ImVec2(stripX + S(6), sy + rowH2 * 1.5f), ink, lw);
+        dot(ImVec2(busX, sy + rowH2 * 0.5f), ink); dot(ImVec2(busX, sy + rowH2 * 1.5f), ink);
+        ground(ImVec2(stripX - S(14), sy + rowH2 * 2.5f), ink);
+        dl->AddLine(ImVec2(stripX - S(14), sy + rowH2 * 2.5f), ImVec2(stripX + S(6), sy + rowH2 * 2.5f), ink, lw);
+    }
+    // ---- notes (bottom left) and the title block (bottom right)
+    {
+        const float ny = top + sheetH - S(108);
+        txt(ImVec2(o.x + S(20), ny), ink, "NOTE:");
+        txt(ImVec2(o.x + S(30), ny + S(14)), ink, "1.  R = number link (caws / cawr),  C = MIDI,  D = keys,  plain wire = audio bus.");
+        txt(ImVec2(o.x + S(30), ny + S(28)), ink, "2.  % = share of the piece in which both ends of a link play.");
+        txt(ImVec2(o.x + S(30), ny + S(42)), ink, "3.  Q / N / LFO = generators, IC = VCA (envelope), R/C = filter, DLY / REV / SEQ = processors.");
+        txt(ImVec2(o.x + S(30), ny + S(56)), ink, "4.  The bar under every name: where in the piece the stage plays.");
+    }
+    {
+        const float bw = S(230), bh = S(64);
+        const ImVec2 b1(o.x + sheetW - S(10), top + sheetH - S(10)), b0(b1.x - bw, b1.y - bh);
+        dl->AddRect(b0, b1, ink, 0.f, 0, lw);
+        dl->AddLine(ImVec2(b0.x, b0.y + S(22)), ImVec2(b1.x, b0.y + S(22)), ink, S(0.8f));
+        std::string title = g_proj.score.title;
+        if (title.empty()) title = g_projectPath.empty() ? std::string("UNTITLED") : std::filesystem::u8path(g_projectPath).stem().u8string();
+        txt(ImVec2(b0.x + S(8), b0.y + S(5)), ink, "CAW - CODE AUDIO WORKSTATION");
+        txt(ImVec2(b0.x + S(8), b0.y + S(27)), ink, "SCHEMATIC, " + title);
+        char ln[96]; std::snprintf(ln, sizeof ln, "%zu STAGES  %zu LINKS  %.0f s", n, cables.size(), end);
+        txt(ImVec2(b0.x + S(8), b0.y + S(42)), ink, ln);
+    }
+    (void)paper;
+    outH = sheetH + S(10);
+}
+
+// ---- PATCH view: the block diagram of the piece (roles, weighted wires, MASTER bus, time strips)
+static void drawBlockDiagram(ImDrawList* dl, const std::vector<patchmap::Module>& mods, const std::vector<patchmap::Cable>& cables,
+                          ImVec2 o, float W, float top, ImU32 ink, ImU32 paper, bool live, float& outH) {
+    using namespace patchmap;
+    const size_t n = mods.size();
+    std::vector<schem::Info> inf(n);
+    double end = 1.0;
+    for (size_t i = 0; i < n; ++i) { inf[i] = schem::info(mods[i], cables, i); end = std::max(end, inf[i].t1); }
+    // columns: controls first, then sources, processors, sinks; inside a role: by signal depth
+    std::vector<int> depth(n, 0);
+    for (size_t pass = 0; pass < n; ++pass) {
+        bool changed = false;
+        for (const Cable& c : cables)
+            if (depth[(size_t)c.to] < depth[(size_t)c.from] + 1 && depth[(size_t)c.from] + 1 < (int)n) { depth[(size_t)c.to] = depth[(size_t)c.from] + 1; changed = true; }
+        if (!changed) break;
+    }
+    int cols = 0; for (int d : depth) cols = std::max(cols, d + 1);
+    const float masterW = S(46);
+    const float blkW = S(190), headH = S(22), bodyH = S(56), portH = S(16), gapY = S(40);
+    const float colW = std::max(blkW + S(120), (W - S(40) - masterW - S(40)) / (float)std::max(1, cols));
+    std::vector<ImVec2> pos(n); std::vector<float> hgt(n);
+    std::vector<float> colY((size_t)std::max(1, cols), 0.f);
+    float maxY = 0.f;
+    for (size_t i = 0; i < n; ++i) {
+        const int rows = (int)std::max<size_t>(1, std::max(mods[i].ins.size(), mods[i].outs.size()));
+        hgt[i] = headH + std::max(bodyH, portH * (float)rows + S(30)) + S(10);
+        float& y = colY[(size_t)depth[i]];
+        pos[i] = ImVec2(o.x + S(20) + colW * (float)depth[i], top + y);
+        y += hgt[i] + gapY;
+        maxY = std::max(maxY, y);
+    }
+    const float masterX = o.x + W - S(20) - masterW;
+    auto port = [&](size_t m, bool out, const Jack& j) {
+        const auto& v = out ? mods[m].outs : mods[m].ins;
+        size_t idx = 0; for (size_t q = 0; q < v.size(); ++q) if (v[q].kind == j.kind && v[q].name == j.name) { idx = q; break; }
+        return ImVec2(pos[m].x + (out ? blkW : 0.f), pos[m].y + headH + S(8) + portH * ((float)idx + 0.5f));
+    };
+    const ImU32 hot = patchmap::liveCol();
+    const ImU32 soft = IM_COL32((ink >> IM_COL32_R_SHIFT) & 255, (ink >> IM_COL32_G_SHIFT) & 255, (ink >> IM_COL32_B_SHIFT) & 255, 60);
+    // ---- the master bus bar on the right: everything that sounds goes there
+    const float busTop = top, busBot = top + std::max(maxY - gapY, S(120));
+    dl->AddRectFilled(ImVec2(masterX, busTop), ImVec2(masterX + S(10), busBot), ink);
+    dl->AddText(ImVec2(masterX - S(4), busBot + S(6)), ink, "MASTER");
+    {   // speaker symbol under the bus
+        const float cx = masterX + S(5), cy = busBot + S(36);
+        dl->AddRectFilled(ImVec2(cx - S(9), cy - S(6)), ImVec2(cx - S(3), cy + S(6)), ink);
+        dl->AddTriangleFilled(ImVec2(cx - S(3), cy - S(6)), ImVec2(cx + S(7), cy - S(13)), ImVec2(cx + S(7), cy + S(13)), ink);
+        dl->AddTriangleFilled(ImVec2(cx - S(3), cy + S(6)), ImVec2(cx + S(7), cy - S(13)), ImVec2(cx + S(7), cy + S(13)), ink);
+        for (int r = 1; r <= 2; ++r) dl->PathArcTo(ImVec2(cx + S(9), cy), S(6) * (float)r + S(3), -0.8f, 0.8f, 10), dl->PathStroke(ink, 0, S(1.5f));
+    }
+    // ---- live state of each block (playing now)
+    std::vector<bool> act(n, false);
+    for (size_t i = 0; i < n; ++i) act[i] = live && trackActiveNow(mods[i].trackId);
+    // ---- wires: orthogonal; audio = double line, width by weight; data = single thin line with its symbol
+    static std::vector<float> runT, glow;
+    static std::map<std::string, std::uint64_t> seen;
+    if (runT.size() != cables.size()) { runT.assign(cables.size(), -1.f); glow.assign(cables.size(), 0.f); }
+    const float dt = std::min(0.1f, ImGui::GetIO().DeltaTime);
+    int backCount = 0;
+    std::vector<std::vector<ImVec2>> paths(cables.size());
+    for (size_t ci = 0; ci < cables.size(); ++ci) {
+        const Cable& c = cables[ci];
+        const ImVec2 a = port((size_t)c.from, true, c.jack), b = port((size_t)c.to, false, c.jack);
+        const float lane = S(12) + S(7) * (float)(ci % 8);
+        if (b.x > a.x + S(30)) { const float mx = std::min(b.x - S(16), a.x + lane + S(14)); paths[ci] = {a, ImVec2(mx, a.y), ImVec2(mx, b.y), b}; }
+        else { const float y = top + maxY - gapY + S(20) + S(14) * (float)(backCount++ % 6);
+               paths[ci] = {a, ImVec2(a.x + lane, a.y), ImVec2(a.x + lane, y), ImVec2(b.x - lane, y), ImVec2(b.x - lane, b.y), b}; }
+    }
+    auto polyLen = [](const std::vector<ImVec2>& p) { float t = 0; for (size_t k = 1; k < p.size(); ++k) t += std::fabs(p[k].x - p[k - 1].x) + std::fabs(p[k].y - p[k - 1].y); return t; };
+    auto pointAt = [](const std::vector<ImVec2>& p, float at) {
+        for (size_t k = 1; k < p.size(); ++k) {
+            const float l = std::fabs(p[k].x - p[k - 1].x) + std::fabs(p[k].y - p[k - 1].y);
+            if (at <= l || k + 1 == p.size()) { const float u = l > 0 ? std::min(1.f, at / l) : 0.f; return ImVec2(p[k - 1].x + (p[k].x - p[k - 1].x) * u, p[k - 1].y + (p[k].y - p[k - 1].y) * u); }
+            at -= l;
+        }
+        return p.back();
+    };
+    for (size_t ci = 0; ci < cables.size(); ++ci) {
+        const Cable& c = cables[ci];
+        const auto& p = paths[ci];
+        const double wgt = schem::weight(inf[(size_t)c.from], inf[(size_t)c.to], end);
+        const bool audio = c.jack.kind == Audio;
+        // live: traffic, but only while both ends play
+        bool hotW = false;
+        if (live) {
+            const int kind = c.jack.kind;
+            const std::string name = (kind == Midi || kind == Keys) ? std::string() : c.key;
+            if (name == "@play" && g_timelineRun) patchact::hit(0, "@play");
+            if (!((kind == Audio || kind == Number) && name.empty())) {
+                const std::uint64_t h = patchact::hits(kind, name);
+                std::uint64_t& sv = seen[std::to_string(ci) + "|" + std::to_string(kind) + ":" + name];
+                if (h != sv) { sv = h; if (act[(size_t)c.from] && act[(size_t)c.to]) { glow[ci] = 1.f; if (runT[ci] < 0.f) runT[ci] = 0.f; } }
+            }
+            hotW = glow[ci] > 0.08f;
+            glow[ci] = std::max(0.f, glow[ci] - dt * 2.f);
+        }
+        const ImU32 col = hotW ? hot : ink;
+        const float w = audio ? S(1.6f) + S(4.5f) * (float)wgt : S(1.2f);
+        for (size_t k = 1; k < p.size(); ++k) {
+            if (audio) {   // a signal: a filled band of the weight's width with a light core
+                dl->AddLine(p[k - 1], p[k], col, w + S(2.f));
+                if (w > S(2.4f)) dl->AddLine(p[k - 1], p[k], paper, std::max(S(0.8f), w - S(2.4f)));
+            } else {       // data: thin, dashed (number), dotted (MIDI), dash-dot (keys)
+                const ImVec2 a = p[k - 1], b = p[k];
+                const float len = std::fabs(b.x - a.x) + std::fabs(b.y - a.y);
+                const float on = c.jack.kind == Midi ? S(2.f) : S(6.f), off = S(4.f);
+                for (float t = 0; t < len; t += on + off) {
+                    const float t1 = std::min(len, t + on);
+                    dl->AddLine(ImVec2(a.x + (b.x - a.x) * t / len, a.y + (b.y - a.y) * t / len), ImVec2(a.x + (b.x - a.x) * t1 / len, a.y + (b.y - a.y) * t1 / len), col, w);
                 }
             }
         }
-        if (t.kind != 3 && t.kind != 4) continue;
-        // VSTe output always goes to the master now (master = replace the source, mix = alongside it).
-        routes.push_back({t.name, "MASTER", true});
-        // Each enabled track / clips input feeds the VSTe; master inputs have no named source node.
-        if (t.kind == 4) for (const auto& in : t.vstInputs)
-            if (in.on && in.mode != 2 && !in.name.empty())
-                routes.push_back({in.name, t.name, false});
+        // the input symbol
+        const ImVec2 e = p.back(); const float r = S(4.5f);
+        if (audio) dl->AddTriangleFilled(e, ImVec2(e.x - r * 2.f, e.y - r * 1.2f), ImVec2(e.x - r * 2.f, e.y + r * 1.2f), col);
+        else if (c.jack.kind == Number) { dl->AddCircleFilled(ImVec2(e.x - r, e.y), r, paper); dl->AddCircle(ImVec2(e.x - r, e.y), r, col, 12, S(1.4f)); }
+        else if (c.jack.kind == Midi) dl->AddRectFilled(ImVec2(e.x - r * 2, e.y - r), ImVec2(e.x, e.y + r), col);
+        else dl->AddQuadFilled(ImVec2(e.x - r, e.y - r), e, ImVec2(e.x - r, e.y + r), ImVec2(e.x - 2 * r, e.y), col);
+        dl->AddCircleFilled(p.front(), S(2.6f), col);
+        // label: bus name + weight
+        char lb[96]; std::snprintf(lb, sizeof lb, "%s  %d%%", jackLabel(c.jack).c_str(), (int)std::lround(wgt * 100.0));
+        size_t best = 1; float bl = 0.f;
+        for (size_t k = 1; k < p.size(); ++k) { const float l = std::fabs(p[k].x - p[k - 1].x) + std::fabs(p[k].y - p[k - 1].y); if (l > bl) { bl = l; best = k; } }
+        const ImVec2 mid((p[best - 1].x + p[best].x) * 0.5f, (p[best - 1].y + p[best].y) * 0.5f);
+        const ImVec2 ts = ImGui::CalcTextSize(lb);
+        if (bl > ts.x + S(10)) {
+            dl->AddRectFilled(ImVec2(mid.x - ts.x * 0.5f - S(3), mid.y - ts.y - S(4)), ImVec2(mid.x + ts.x * 0.5f + S(3), mid.y - S(3)), paper);
+            dl->AddText(ImVec2(mid.x - ts.x * 0.5f, mid.y - ts.y - S(4)), col, lb);
+        }
+        if (live && runT[ci] >= 0.f) {
+            const float total = polyLen(p);
+            const ImVec2 q = pointAt(p, runT[ci] * total);
+            dl->AddCircleFilled(q, S(7.f), patchmap::liveCol(80));
+            dl->AddCircleFilled(q, S(4.f), hot);
+            runT[ci] += dt * std::max(0.7f, S(420.f) / std::max(S(40.f), total));
+            if (runT[ci] >= 1.f) runT[ci] = (audio && glow[ci] > 0.3f) ? 0.f : -1.f;
+        }
     }
-    for (const auto& route : codeRoutes) routes.push_back({route.first, route.second, false});
-    ImGui::TextUnformatted("SCORE PATCH BOARD");
-    ImGui::TextDisabled("VST outputs and literal cawsa/cawra in Csound clips. Dynamic code and other routes are not shown.");
-    if (routes.empty()) { ImGui::TextDisabled("No recognized routes yet."); return; }
-    ImGui::BeginChild("##score_patchboard", ImVec2(0, S(400)), true, ImGuiWindowFlags_HorizontalScrollbar);
-    const ImVec2 origin = ImGui::GetCursorScreenPos();
-    const float width = std::max(S(570), ImGui::GetContentRegionAvail().x);
-    const float rowH = S(64), left = origin.x + S(20), right = origin.x + width - S(210);
+    // ---- blocks
+    for (size_t i = 0; i < n; ++i) {
+        const schem::Info& f = inf[i];
+        const ImVec2 a = pos[i], b(a.x + blkW, a.y + hgt[i]);
+        const ImU32 edge = act[i] ? hot : ink;
+        const float ew = act[i] ? S(2.6f) : S(1.8f);
+        if (f.role == schem::Control) {   // data only: rounded, dashed outline
+            dl->AddRectFilled(a, b, paper, S(10));
+            const float per = 2 * (blkW + hgt[i]);
+            for (float t = 0; t < per; t += S(10)) {
+                auto P = [&](float u) {
+                    u = std::fmod(u, per);
+                    if (u < blkW) return ImVec2(a.x + u, a.y);
+                    u -= blkW; if (u < hgt[i]) return ImVec2(b.x, a.y + u);
+                    u -= hgt[i]; if (u < blkW) return ImVec2(b.x - u, b.y);
+                    u -= blkW; return ImVec2(a.x, b.y - u);
+                };
+                dl->AddLine(P(t), P(t + S(6)), edge, ew);
+            }
+        } else {
+            dl->AddRectFilled(a, b, paper);
+            dl->AddRect(a, b, edge, 0.f, 0, ew);
+            if (f.role == schem::Processor) { dl->AddRect(ImVec2(a.x + S(3), a.y + S(3)), ImVec2(b.x - S(3), b.y - S(3)), edge, 0.f, 0, S(0.8f)); }
+        }
+        // header: name + role
+        static const char* roles[] = {"SOURCE", "PROCESSOR", "CONTROL", "OUTPUT"};
+        dl->AddRectFilled(ImVec2(a.x + S(1), a.y + S(1)), ImVec2(b.x - S(1), a.y + headH), f.role == schem::Control ? soft : ink, f.role == schem::Control ? S(9) : 0.f, ImDrawFlags_RoundCornersTop);
+        const ImU32 headInk = f.role == schem::Control ? ink : paper;
+        dl->PushClipRect(a, ImVec2(b.x - S(76), a.y + headH), true);
+        dl->AddText(ImVec2(a.x + S(7), a.y + S(4)), headInk, mods[i].title.c_str());
+        dl->PopClipRect();
+        const ImVec2 rs = ImGui::CalcTextSize(roles[f.role]);
+        dl->AddText(ImVec2(b.x - rs.x - S(7), a.y + S(4)), headInk, roles[f.role]);
+        // the role symbol (left of the body)
+        const ImVec2 sc(a.x + S(22), a.y + headH + S(26));
+        if (f.role == schem::Source) {          // oscillator: a circle with a sine
+            dl->AddCircle(sc, S(13), ink, 24, S(1.6f));
+            ImVec2 pt[17]; for (int q = 0; q <= 16; ++q) pt[q] = ImVec2(sc.x - S(9) + S(18) * q / 16.f, sc.y - S(6) * std::sin(6.2831853f * q / 16.f));
+            dl->AddPolyline(pt, 17, ink, 0, S(1.4f));
+        } else if (f.role == schem::Processor) { // filter: a box with a slope
+            dl->AddRect(ImVec2(sc.x - S(13), sc.y - S(11)), ImVec2(sc.x + S(13), sc.y + S(11)), ink, 0, 0, S(1.4f));
+            dl->AddLine(ImVec2(sc.x - S(10), sc.y - S(4)), ImVec2(sc.x + S(2), sc.y - S(4)), ink, S(1.4f));
+            dl->AddLine(ImVec2(sc.x + S(2), sc.y - S(4)), ImVec2(sc.x + S(10), sc.y + S(8)), ink, S(1.4f));
+        } else if (f.role == schem::Control) {   // control: a knob
+            dl->AddCircle(sc, S(11), ink, 20, S(1.6f));
+            dl->AddLine(sc, ImVec2(sc.x + S(7), sc.y - S(8)), ink, S(2));
+            for (int q = 0; q < 7; ++q) { const float an = 2.4f + q * 0.75f; dl->AddLine(ImVec2(sc.x + std::cos(an) * S(14), sc.y + std::sin(an) * S(14)), ImVec2(sc.x + std::cos(an) * S(17), sc.y + std::sin(an) * S(17)), ink, S(1)); }
+        } else {                                 // output: a speaker
+            dl->AddRectFilled(ImVec2(sc.x - S(11), sc.y - S(6)), ImVec2(sc.x - S(4), sc.y + S(6)), ink);
+            dl->AddTriangleFilled(ImVec2(sc.x - S(4), sc.y - S(6)), ImVec2(sc.x + S(8), sc.y - S(13)), ImVec2(sc.x + S(8), sc.y + S(13)), ink);
+            dl->AddTriangleFilled(ImVec2(sc.x - S(4), sc.y + S(6)), ImVec2(sc.x + S(8), sc.y - S(13)), ImVec2(sc.x + S(8), sc.y + S(13)), ink);
+        }
+        // details: engine + clips, what it does
+        char d1[96]; std::snprintf(d1, sizeof d1, "%s  -  %d clip%s", f.engine.c_str(), f.clips, f.clips == 1 ? "" : "s");
+        dl->PushClipRect(ImVec2(a.x + S(42), a.y + headH), ImVec2(b.x - S(4), b.y), true);
+        dl->AddText(ImVec2(a.x + S(44), a.y + headH + S(6)), ink, d1);
+        if (!f.what.empty()) {
+            std::string w = f.what; if (w.size() > 40) w = w.substr(0, 38) + "..";
+            dl->AddText(ImGui::GetFont(), ImGui::GetFontSize() * 0.85f, ImVec2(a.x + S(44), a.y + headH + S(24)), ink, w.c_str());
+        }
+        dl->PopClipRect();
+        // time strip: where in the piece the block plays (and the playhead)
+        const float ty = b.y - S(9), tx0 = a.x + S(8), tx1 = b.x - S(8);
+        dl->AddLine(ImVec2(tx0, ty), ImVec2(tx1, ty), soft, S(3));
+        dl->AddLine(ImVec2(tx0 + (tx1 - tx0) * (float)(f.t0 / end), ty), ImVec2(tx0 + (tx1 - tx0) * (float)(f.t1 / end), ty), ink, S(3));
+        if (live && g_timelineRun) { const float px = tx0 + (tx1 - tx0) * (float)std::min(1.0, g_play / end); dl->AddLine(ImVec2(px, ty - S(4)), ImVec2(px, ty + S(4)), hot, S(2)); }
+        // ports
+        for (const Jack& j : mods[i].ins) { const ImVec2 p = port(i, false, j); dl->AddLine(p, ImVec2(p.x + S(6), p.y), ink, S(1.5f)); }
+        for (const Jack& j : mods[i].outs) { const ImVec2 p = port(i, true, j); dl->AddLine(ImVec2(p.x - S(6), p.y), p, ink, S(1.5f)); }
+        // a block that sounds feeds the master bus: a thick line from its right edge to the bar
+        if (f.sounds) {
+            const float y = b.y - S(22);
+            const ImVec2 s0(b.x, y), s1(masterX, y);
+            dl->AddLine(s0, s1, act[i] ? hot : soft, S(3.f));
+            dl->AddTriangleFilled(ImVec2(masterX, y), ImVec2(masterX - S(8), y - S(5)), ImVec2(masterX - S(8), y + S(5)), act[i] ? hot : ink);
+        }
+    }
+    outH = std::max(maxY, busBot - top + S(60)) + S(14) * (float)std::min(6, backCount) + S(30);
+}
+
+void drawScoreRoutingMap() {
+    using namespace patchmap;
+    loadColors();
+    float pc[3] = {((patchRgb() >> 16) & 255) / 255.f, ((patchRgb() >> 8) & 255) / 255.f, (patchRgb() & 255) / 255.f};
+    float bc[3] = {((paperRgb() >> 16) & 255) / 255.f, ((paperRgb() >> 8) & 255) / 255.f, (paperRgb() & 255) / 255.f};
+    auto pack = [](const float* c) { return ((uint32_t)std::lround(c[0] * 255) << 16) | ((uint32_t)std::lround(c[1] * 255) << 8) | (uint32_t)std::lround(c[2] * 255); };
+    if (ImGui::ColorEdit3("Patch##pm_patch", pc, ImGuiColorEditFlags_NoInputs)) { patchRgb() = pack(pc); saveColors(); }
+    ImGui::SameLine();
+    if (ImGui::ColorEdit3("Background##pm_paper", bc, ImGuiColorEditFlags_NoInputs)) { paperRgb() = pack(bc); saveColors(); }
+    ImGui::SameLine();
+    ImGui::SameLine();
+    float lc[3] = {((liveRgb() >> 16) & 255) / 255.f, ((liveRgb() >> 8) & 255) / 255.f, (liveRgb() & 255) / 255.f};
+    if (ImGui::ColorEdit3("Live##pm_live_col", lc, ImGuiColorEditFlags_NoInputs)) { liveRgb() = pack(lc); saveColors(); }
+    if (ImGui::IsItemHovered()) helpTip("%s", "The colour of the Live light: the glowing jacks, the running pulses and the active wires / stages.");
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Default##pm_def")) { patchRgb() = 0x000000u; paperRgb() = 0xFFFFFFu; liveRgb() = 0xED8026u; saveColors(); }
+    ImGui::SameLine(0, S(20));
+    static bool live = false;
+    {   // Live: the sheet flashes with what really passes - a pulse runs along the cable from sender to receiver
+        const bool was = live;
+        if (was) pushBtnOn(ImVec4(0.80f, 0.20f, 0.18f, 1.f));
+        if (ImGui::SmallButton(live ? "Live  (on)##pm_live" : "Live##pm_live")) live = !live;
+        if (was) ImGui::PopStyleColor(3);
+        if (ImGui::IsItemHovered()) helpTip("%s", "Show the traffic while the project plays: a sending jack lights up, a pulse travels along the cable, and the receiving jack lights up when it arrives.");
+    }
+    ImGui::SameLine(0, S(20));
+    static int view = 0;   // 0 patch sheet, 1 schematic
+    if (ImGui::RadioButton("Patch##pm_v0", view == 0)) view = 0;
+    ImGui::SameLine();
+    if (ImGui::RadioButton("Schematic##pm_v1", view == 1)) view = 1;
+    ImGui::SameLine(0, S(20));
+    static float zoom = 1.f;   // both views: the whole sheet is scaled (Ctrl + wheel over it works too)
+    {
+        int pct = zoom < 0.f ? 100 : (int)std::lround(zoom * 100.f);
+        ImGui::SetNextItemWidth(S(140));
+        if (ImGui::SliderInt("##pm_zoom", &pct, 30, 150, "zoom %d%%", ImGuiSliderFlags_AlwaysClamp)) zoom = pct / 100.f;
+    }
+    if (ImGui::IsItemHovered()) helpTip("%s", "Zoom the sheet (Ctrl + mouse wheel over the sheet). Double-click to type a value.");
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Fit##pm_fit")) zoom = -1.f;   // fit to the window width on the next draw
+    std::vector<Module> mods; std::vector<Cable> cables;
+    build(mods, cables);
+    const ImU32 ink = IM_COL32((patchRgb() >> 16) & 255, (patchRgb() >> 8) & 255, patchRgb() & 255, 255);
+    const ImU32 paper = IM_COL32((paperRgb() >> 16) & 255, (paperRgb() >> 8) & 255, paperRgb() & 255, 255);
+    // Both scrollbars are always there: a scrollbar that comes and goes changes the width the sheet is
+    // laid out for, which changes the content size, which brings the scrollbar back (the window shook).
+    ImGui::BeginChild("##patch_sheet", ImVec2(0, 0), true, ImGuiWindowFlags_HorizontalScrollbar |
+                      ImGuiWindowFlags_AlwaysHorizontalScrollbar | ImGuiWindowFlags_AlwaysVerticalScrollbar |
+                      (ImGui::GetIO().KeyCtrl ? ImGuiWindowFlags_NoScrollWithMouse : 0));   // Ctrl + wheel zooms instead of scrolling
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    ImGui::Dummy(ImVec2(width, rowH * routes.size() + S(20)));
-    for (size_t i = 0; i < routes.size(); ++i) {
-        const float y = origin.y + S(12) + i * rowH;
-        const ImU32 wire = routes[i].toMaster ? IM_COL32(246, 151, 58, 255) : IM_COL32(67, 193, 200, 255);
-        dl->AddRectFilled(ImVec2(left, y), ImVec2(left + S(180), y + S(45)), IM_COL32(39, 42, 46, 255), S(4));
-        dl->AddRect(ImVec2(left, y), ImVec2(left + S(180), y + S(45)), IM_COL32(111, 105, 91, 255), S(4));
-        dl->PushClipRect(ImVec2(left + S(8), y), ImVec2(left + S(174), y + S(45)), true);
-        dl->AddText(ImVec2(left + S(10), y + S(13)), IM_COL32(235, 232, 219, 255), routes[i].from.c_str());
-        dl->PopClipRect();
-        dl->AddBezierCubic(ImVec2(left + S(180), y + S(22)), ImVec2(left + S(230), y + S(22)),
-                           ImVec2(right - S(45), y + S(22)), ImVec2(right, y + S(22)), wire, S(3));
-        dl->AddCircleFilled(ImVec2(left + S(180), y + S(22)), S(5), wire);
-        dl->AddRectFilled(ImVec2(right, y), ImVec2(right + S(180), y + S(45)), IM_COL32(40, 43, 45, 255), S(4));
-        dl->AddRect(ImVec2(right, y), ImVec2(right + S(180), y + S(45)), IM_COL32(111, 105, 91, 255), S(4));
-        dl->AddCircleFilled(ImVec2(right, y + S(22)), S(5), wire);
-        dl->PushClipRect(ImVec2(right + S(10), y), ImVec2(right + S(178), y + S(45)), true);
-        dl->AddText(ImVec2(right + S(12), y + S(13)), IM_COL32(235, 232, 219, 255), routes[i].to.c_str());
-        dl->PopClipRect();
+    const ImVec2 o = ImGui::GetCursorScreenPos();
+    const float k = S(1.f);
+    const float W = std::max(S(600), ImGui::GetWindowContentRegionMax().x - ImGui::GetWindowContentRegionMin().x);   // the fixed view width (not the scrolled content)
+    // legend
+    const float legendH = S(34);
+    if (view == 0 || view == 1) {   // Patch = the block diagram, Schematic = the circuit sheet
+        float h = 0.f;
+        {   // the paper: the whole visible area (the background - not scaled)
+            const ImVec2 wa = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
+            dl->AddRectFilled(wa, ImVec2(wa.x + ws.x, wa.y + ws.y), paper);
+        }
+        // ZOOM: everything is drawn at 100 %, then the new vertices are scaled around the sheet's corner
+        const int vtx0 = dl->VtxBuffer.Size;
+        const float viewW = W;
+        if (ImGui::IsWindowHovered() && ImGui::GetIO().KeyCtrl && ImGui::GetIO().MouseWheel != 0.f)
+            zoom = std::min(1.5f, std::max(0.3f, (zoom < 0.f ? 1.f : zoom) * (ImGui::GetIO().MouseWheel > 0 ? 1.1f : 1.f / 1.1f)));
+        // measure first (draw into a throwaway list would cost; the height is computed inside: draw, then size)
+        const float avail = ImGui::GetContentRegionAvail().y;
+        if (mods.empty()) {
+            dl->AddText(ImVec2(o.x + S(20), o.y + legendH + S(20)), ink, "No connections between tracks yet.");
+            h = S(80);
+        } else if (view == 0) {
+            {   // the Patch legend
+                float x = o.x + S(14); const float y = o.y + S(16);
+                dl->AddText(ImVec2(x, y - S(8)), ink, "PATCH"); x += S(80);
+                dl->AddLine(ImVec2(x, y - S(2)), ImVec2(x + S(40), y - S(2)), ink, S(5)); dl->AddLine(ImVec2(x, y - S(2)), ImVec2(x + S(40), y - S(2)), paper, S(2));
+                dl->AddText(ImVec2(x + S(46), y - S(9)), ink, "audio (width = how much)"); x += S(220);
+                for (float t = 0; t < S(40); t += S(10)) dl->AddLine(ImVec2(x + t, y - S(2)), ImVec2(x + t + S(6), y - S(2)), ink, S(1.2f));
+                dl->AddText(ImVec2(x + S(46), y - S(9)), ink, "data: o number  [] MIDI  <> keys"); x += S(260);
+                dl->AddText(ImVec2(x, y - S(9)), ink, "% = share of the piece the link is used");
+            }
+            drawBlockDiagram(dl, mods, cables, o, W, o.y + legendH + S(20), ink, paper, live, h);
+            h += legendH + S(10);
+        } else drawSchematic(dl, mods, cables, o, W, o.y + S(10), ink, paper, live, h);
+        // the sheet's real width: the furthest vertex drawn
+        float maxX = o.x + W;
+        for (int v = vtx0; v < dl->VtxBuffer.Size; ++v) maxX = std::max(maxX, dl->VtxBuffer[v].pos.x);
+        const float fullW = maxX - o.x + S(10), fullH = S(10) + h;
+        if (zoom < 0.f) zoom = std::min(1.5f, std::max(0.3f, viewW / std::max(1.f, fullW)));   // Fit
+        if (std::fabs(zoom - 1.f) > 1e-3f)
+            for (int v = vtx0; v < dl->VtxBuffer.Size; ++v) {
+                ImVec2& p = dl->VtxBuffer[v].pos;
+                p.x = o.x + (p.x - o.x) * zoom;
+                p.y = o.y + (p.y - o.y) * zoom;
+            }
+        ImGui::Dummy(ImVec2(std::floor(fullW * zoom), std::floor(std::max(fullH * zoom, avail - S(4)))));
+        ImGui::EndChild();
+        return;
     }
+    // module layout: a grid, every module as tall as its jacks
+    const float modW = S(190), rowH = S(20), head = S(28), gapX = S(90), gapY = S(70);
+    const int cols = std::max(1, (int)((W - S(20)) / (modW + gapX)));
+    std::vector<ImVec2> pos(mods.size());
+    std::vector<float> hgt(mods.size());
+    float colY[16] = {};
+    float totalH = 0.f;
+    for (size_t i = 0; i < mods.size(); ++i) {
+        const int col = (int)(i % (size_t)cols);
+        const int rows = (int)std::max(mods[i].ins.size(), mods[i].outs.size());
+        hgt[i] = head + rowH * (float)std::max(1, rows) + S(10);
+        pos[i] = ImVec2(o.x + S(20) + col * (modW + gapX), o.y + legendH + S(16) + colY[std::min(col, 15)]);
+        colY[std::min(col, 15)] += hgt[i] + gapY;
+        totalH = std::max(totalH, colY[std::min(col, 15)]);
+    }
+    const float H = std::max(ImGui::GetContentRegionAvail().y, legendH + totalH + S(40));
+    dl->AddRectFilled(o, ImVec2(o.x + W, o.y + H), paper);
+    {   // legend: the four cable kinds
+        float x = o.x + S(14); const float y = o.y + S(16);
+        dl->AddText(ImVec2(x, y - S(8)), ink, "PATCH SHEET"); x += S(110);
+        for (int kd = 0; kd < 4; ++kd) {
+            cable(dl, ImVec2(x, y - S(6)), ImVec2(x + S(46), y - S(6)), kd, ink, 0.4f * k);
+            dl->AddText(ImVec2(x + S(52), y - S(13)), ink, kindName(kd));
+            x += S(120);
+        }
+    }
+    auto jackPos = [&](size_t m, bool out, const Jack& j) {
+        const auto& v = out ? mods[m].outs : mods[m].ins;
+        size_t idx = 0; for (size_t q = 0; q < v.size(); ++q) if (v[q].kind == j.kind && v[q].name == j.name) { idx = q; break; }
+        return ImVec2(pos[m].x + (out ? modW : 0.f), pos[m].y + head + rowH * (float)idx + rowH * 0.5f + S(4));
+    };
+    if (mods.empty()) {
+        dl->AddText(ImVec2(o.x + S(20), o.y + legendH + S(20)), ink, "No connections between tracks yet.");
+        dl->AddText(ImVec2(o.x + S(20), o.y + legendH + S(40)), ink, "Send from one track and receive in another (caws / cawr, audio buses, MIDI, VSTe inputs).");
+    }
+    // modules
+    for (size_t i = 0; i < mods.size(); ++i) {
+        const ImVec2 a = pos[i], b(a.x + modW, a.y + hgt[i]);
+        dl->AddRectFilled(a, b, paper, S(3));
+        dl->AddRect(a, b, ink, S(3), 0, S(1.6f));
+        dl->AddLine(ImVec2(a.x, a.y + head), ImVec2(b.x, a.y + head), ink, S(1.f));
+        dl->PushClipRect(a, ImVec2(b.x - S(4), a.y + head), true);
+        dl->AddText(ImVec2(a.x + S(8), a.y + S(7)), ink, mods[i].title.c_str());
+        dl->PopClipRect();
+        const ImVec2 ts = ImGui::CalcTextSize(mods[i].tag.c_str());
+        dl->AddText(ImVec2(b.x - ts.x - S(8), a.y + S(7)), ink, mods[i].tag.c_str());
+        for (size_t q = 0; q < mods[i].ins.size(); ++q) {
+            const ImVec2 jp = jackPos(i, false, mods[i].ins[q]);
+            dl->AddCircleFilled(jp, S(5.5f), paper); dl->AddCircle(jp, S(5.5f), ink, 16, S(1.6f)); dl->AddCircleFilled(jp, S(2.f), ink);
+            dl->AddText(ImVec2(jp.x + S(10), jp.y - S(7)), ink, jackLabel(mods[i].ins[q]).c_str());
+        }
+        for (size_t q = 0; q < mods[i].outs.size(); ++q) {
+            const ImVec2 jp = jackPos(i, true, mods[i].outs[q]);
+            dl->AddCircleFilled(jp, S(5.5f), paper); dl->AddCircle(jp, S(5.5f), ink, 16, S(1.6f)); dl->AddCircleFilled(jp, S(2.f), ink);
+            const std::string lb = jackLabel(mods[i].outs[q]);
+            const ImVec2 ls = ImGui::CalcTextSize(lb.c_str());
+            dl->AddText(ImVec2(jp.x - ls.x - S(10), jp.y - S(7)), ink, lb.c_str());
+        }
+    }
+    // cables, on top. LIVE: every frame each cable asks its bridge "did anything pass since the last
+    // frame?" (a counter). Yes: the sender jack lights, a pulse starts; when the pulse reaches the
+    // other end the receiver lights. Audio keeps sending pulses while the signal lasts.
+    struct Pulse { size_t cable; float t; };
+    static std::vector<Pulse> pulses;
+    static std::vector<std::uint64_t> seen;
+    static std::vector<float> outGlow, inGlow, lastSend;
+    if (seen.size() != cables.size()) { seen.assign(cables.size(), 0); outGlow.assign(cables.size(), 0.f); inGlow.assign(cables.size(), 0.f); lastSend.assign(cables.size(), -10.f); pulses.clear(); }
+    const float dt = std::min(0.1f, ImGui::GetIO().DeltaTime);
+    const float now = (float)ImGui::GetTime();
+    const ImU32 hot = patchmap::liveCol();
+    auto glowAt = [&](ImVec2 p, float g) {
+        if (g <= 0.02f) return;
+        const int a = (int)std::lround(std::min(1.f, g) * 255.f);
+        dl->AddCircleFilled(p, S(12.f), patchmap::liveCol(a / 3));
+        dl->AddCircleFilled(p, S(6.5f), patchmap::liveCol(a));
+    };
+    auto bezier = [&](ImVec2 a, ImVec2 b, float t) {
+        const float dist = std::sqrt((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y));
+        const float sag = 25.f * k + dist * 0.18f;
+        const ImVec2 c1(a.x + std::max(30.f * k, (b.x - a.x) * 0.3f), a.y + sag), c2(b.x - std::max(30.f * k, (b.x - a.x) * 0.3f), b.y + sag);
+        const float u = 1.f - t;
+        return ImVec2(u * u * u * a.x + 3 * u * u * t * c1.x + 3 * u * t * t * c2.x + t * t * t * b.x,
+                      u * u * u * a.y + 3 * u * u * t * c1.y + 3 * u * t * t * c2.y + t * t * t * b.y);
+    };
+    for (size_t ci = 0; ci < cables.size(); ++ci) {
+        const Cable& c = cables[ci];
+        const ImVec2 a = jackPos((size_t)c.from, true, c.jack), b = jackPos((size_t)c.to, false, c.jack);
+        if (live) {
+            const int kind = c.jack.kind;
+            std::string name = (kind == Midi || kind == Keys) ? std::string() : c.key;
+            if (name == "@play" && g_timelineRun) patchact::hit(0, "@play");   // engine-internal audio: flowing while the transport plays
+            const std::uint64_t h = (kind == Audio || kind == Number) && name.empty() ? seen[ci] : patchact::hits(kind, name);
+            const bool ends = trackActiveNow(mods[(size_t)c.from].trackId) && trackActiveNow(mods[(size_t)c.to].trackId);
+            if (h != seen[ci] && !ends) seen[ci] = h;   // traffic while a clip at either end is silent: not shown
+            if (h != seen[ci]) {
+                seen[ci] = h;
+                outGlow[ci] = 1.f;
+                const float gap = kind == Audio ? 0.18f : 0.04f;     // audio: a stream of pulses, events: one each (fast ones merge)
+                if (now - lastSend[ci] >= gap && pulses.size() < 600) { pulses.push_back({ci, 0.f}); lastSend[ci] = now; }
+            }
+        }
+        cable(dl, a, b, c.jack.kind, live && outGlow[ci] > 0.15f ? hot : ink, k);
+        dl->AddCircleFilled(a, S(3.f), ink); dl->AddCircleFilled(b, S(3.f), ink);
+        if (live) { glowAt(a, outGlow[ci]); glowAt(b, inGlow[ci]); }
+        outGlow[ci] = std::max(0.f, outGlow[ci] - dt * 3.f);
+        inGlow[ci] = std::max(0.f, inGlow[ci] - dt * 3.f);
+    }
+    if (live) {
+        for (size_t i = 0; i < pulses.size();) {
+            Pulse& p = pulses[i];
+            if (p.cable >= cables.size()) { pulses[i] = pulses.back(); pulses.pop_back(); continue; }
+            const Cable& c = cables[p.cable];
+            const ImVec2 a = jackPos((size_t)c.from, true, c.jack), b = jackPos((size_t)c.to, false, c.jack);
+            const float dist = std::sqrt((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y));
+            p.t += dt * std::max(0.7f, S(420.f) / std::max(S(40.f), dist));   // about 420 px / s, at most 1.4 s per cable
+            if (p.t >= 1.f) { inGlow[p.cable] = 1.f; pulses[i] = pulses.back(); pulses.pop_back(); continue; }   // arrived: the receiver lights
+            const ImVec2 q = bezier(a, b, p.t);
+            dl->AddCircleFilled(q, S(8.f), patchmap::liveCol(80));
+            dl->AddCircleFilled(q, S(4.5f), hot);
+            ++i;
+        }
+        if (!g_timelineRun && pulses.empty())
+            dl->AddText(ImVec2(o.x + S(14), o.y + H - S(24)), ink, "Live: press Play - the sheet shows what passes between the tracks.");
+    } else { pulses.clear(); for (float& g : outGlow) g = 0.f; for (float& g : inGlow) g = 0.f; }
+    ImGui::Dummy(ImVec2(W, H));
     ImGui::EndChild();
 }
+
 #include "app.h"
 void drawScoreMapWindow() {
     if (!g_scoreMapOpen) return;
@@ -372,9 +1404,9 @@ void drawLogo(ImDrawList* dl, ImVec2 origin, float size) {
 void drawMainMenuBar() {
     if (!ImGui::BeginMenuBar()) return;
     if (ImGui::BeginMenu("File")) {
-        if (ImGui::MenuItem("New project", "Ctrl+N")) newProject();
-        if (ImGui::MenuItem("Open project...", "Ctrl+O")) openProject();
-        if (ImGui::MenuItem("Save", "Ctrl+S")) saveProject(false);
+        if (ImGui::MenuItem("New project", keys::label(keys::Action::New))) newProject();
+        if (ImGui::MenuItem("Open project...", keys::label(keys::Action::Open))) openProject();
+        if (ImGui::MenuItem("Save", keys::label(keys::Action::Save))) saveProject(false);
         if (ImGui::MenuItem("Save As...")) saveProject(true);
         // A regular selectable opens the side popup on click, not hover.
         // Unlike BeginMenu, it never draws ImGui's arrow underneath the plus.
@@ -391,30 +1423,33 @@ void drawMainMenuBar() {
             if (g_renderActive && ImGui::MenuItem("Cancel audio export")) { cancelRender(); exportAction = true; }
             if (ImGui::MenuItem("Code clips...")) { g_codeExportOpen = true; exportAction = true; }
             if (ImGui::MenuItem("Score...")) { g_scoreExportOpen = true; exportAction = true; }
+            if (ImGui::MenuItem("Console...")) { g_consoleExportOpen = true; exportAction = true; }
             ImGui::EndPopup();
         }
         if (exportAction) ImGui::CloseCurrentPopup();
         ImGui::Separator();
-        if (ImGui::MenuItem("Exit", "Ctrl+Q")) appRequestClose();
+        if (ImGui::MenuItem("Exit", keys::label(keys::Action::Quit))) appRequestClose();
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Edit")) {
-        if (ImGui::MenuItem("Undo", "Ctrl+Z", false, canUndo())) undo();
-        if (ImGui::MenuItem("Redo", "Ctrl+Y", false, canRedo())) redo();
+        if (ImGui::MenuItem("Undo", keys::label(keys::Action::Undo), false, canUndo())) undo();
+        if (ImGui::MenuItem("Redo", keys::label(keys::Action::Redo), false, canRedo())) redo();
         ImGui::Separator();
-        if (ImGui::MenuItem("Select tool", "1", g_tool == Tool::Select)) g_tool = Tool::Select;
-        if (ImGui::MenuItem("Pen 1 (draw automation, simplified to few dots)", "8", g_tool == Tool::Pen)) g_tool = Tool::Pen;
-        if (ImGui::MenuItem("Pen 2 (draw automation, keeps every dot)", "9", g_tool == Tool::Pen2)) g_tool = Tool::Pen2;
-        if (ImGui::MenuItem("Cut tool (split MIDI regions)", "3", g_tool == Tool::Cut)) g_tool = Tool::Cut;
-        if (ImGui::MenuItem("Join MIDI regions", "4", g_tool == Tool::Join)) runJoinTool();
+        if (ImGui::MenuItem("Select tool", keys::label(keys::Action::ToolSelect), g_tool == Tool::Select)) g_tool = Tool::Select;
+        if (ImGui::MenuItem("Pen 1", keys::label(keys::Action::ToolPen), g_tool == Tool::Pen)) g_tool = Tool::Pen;
+        if (ImGui::MenuItem("Pen 2", keys::label(keys::Action::ToolPen2), g_tool == Tool::Pen2)) g_tool = Tool::Pen2;
+        if (ImGui::MenuItem("Cut tool", keys::label(keys::Action::ToolCut), g_tool == Tool::Cut)) g_tool = Tool::Cut;
+        if (ImGui::MenuItem("Join MIDI regions", keys::label(keys::Action::Join), g_tool == Tool::Join)) runJoinTool();
         ImGui::Separator();
         int laneIndex = -1;
         Clip* clip = selectedClip(&laneIndex);
-        if (ImGui::MenuItem("Duplicate selected clips (same instrument)", "Ctrl+D", false, !g_selClips.empty())) duplicateSelectedClips();
+        if (ImGui::MenuItem("Duplicate selected clips", keys::label(keys::Action::Duplicate), false, !g_selClips.empty())) duplicateSelectedClips();
         if (ImGui::MenuItem("Duplicate clip as new instrument", nullptr, false, clip != nullptr)) duplicateClipAsNew(laneIndex, g_selClip);
         if (ImGui::MenuItem("Edit selected clip code", nullptr, false, clip != nullptr) && clip) clip->editorOpen = true;
         validateAutoSelection();
-        if (ImGui::MenuItem("Delete selected automation points", "Del", false, hasAutoSelection())) deleteSelectedAutoPoints();
+        if (ImGui::MenuItem("Delete selected automation points", keys::label(keys::Action::Delete), false, hasAutoSelection())) deleteSelectedAutoPoints();
+        ImGui::Separator();
+        if (ImGui::MenuItem("Key commands...")) g_keyEditorOpen = true;
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Pool")) {
@@ -429,39 +1464,33 @@ void drawMainMenuBar() {
     }
     if (ImGui::BeginMenu("View")) {
         ImGui::MenuItem("Monitor panel", nullptr, &g_showMonitor);
-        ImGui::MenuItem("Help panel (bottom)", nullptr, &g_helpOn);
+        ImGui::MenuItem("Help panel", nullptr, &g_helpOn);
         ImGui::Separator();
-        ImGui::MenuItem("Master meter and gain (right panel)", nullptr, &g_viewMeter);
+        ImGui::MenuItem("Master meter and gain", nullptr, &g_viewMeter);
         ImGui::MenuItem("Spectrum", nullptr, &g_viewSpectrum);
         ImGui::MenuItem("Signal scope", nullptr, &g_viewScope);
         ImGui::MenuItem("Console", nullptr, &g_viewConsole);
+        if (ImGui::MenuItem("Virtual controller", keys::label(keys::Action::VirtualController))) openVirtualController();
         ImGui::Separator();
         ImGui::TextDisabled("Timeline");
-        if (ImGui::MenuItem("Hide / show all automation lanes", "Alt+H")) toggleHideAllAutomation();
-        if (ImGui::MenuItem("Show all automation lanes", "Alt+J")) showAllAutomation();
-        if (ImGui::MenuItem("Hide / show all MIDI lanes", "Alt+M")) toggleHideAllMidi();
-        if (ImGui::MenuItem("Show all MIDI lanes", "Alt+N")) showAllMidi();
-        ImGui::Separator();
-        ImGui::TextDisabled("Keyboard shortcuts");
-        ImGui::TextDisabled("1 Select   8 Pen   3 Cut   4 Join   Esc = Select");
-        ImGui::TextDisabled("M mute / S solo the selected track");
-        ImGui::TextDisabled("Space play / stop timeline. MIDI editor: - / + move playhead, Shift = fast");
-        ImGui::TextDisabled("Ctrl+D duplicate clips   Del delete");
-        ImGui::TextDisabled("Ctrl+A select all dots of a lane");
-        ImGui::TextDisabled("Ctrl+Z undo   Ctrl+Y redo   Ctrl+S save");
+        if (ImGui::MenuItem("Hide / show all automation lanes", keys::label(keys::Action::HideAutomation))) toggleHideAllAutomation();
+        if (ImGui::MenuItem("Show all automation lanes", keys::label(keys::Action::ShowAutomation))) showAllAutomation();
+        if (ImGui::MenuItem("Hide / show all MIDI lanes", keys::label(keys::Action::HideMidi))) toggleHideAllMidi();
+        if (ImGui::MenuItem("Show all MIDI lanes", keys::label(keys::Action::ShowMidi))) showAllMidi();
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Score")) {
         if (ImGui::MenuItem("Edit score")) g_scoreOpen = true;
+        if (ImGui::MenuItem("Live")) g_scoreLiveOpen = true;
         if (ImGui::MenuItem("Map score")) g_scoreMapOpen = true;
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Settings")) {
         if (ImGui::MenuItem("Engines...")) g_chooseLanguages = true;
         ImGui::Separator();
-        static const char* tabs[] = {"General", "Audio", "Programs", "Editor", "Advanced", "Files"};
-        static const int ids[] = {6, 0, 1, 3, 4, 5};
-        for (int i = 0; i < 6; ++i)
+        static const char* tabs[] = {"General", "Audio", "MIDI", "Programs", "Editor", "Advanced", "Files"};
+        static const int ids[] = {6, 0, 7, 1, 3, 4, 5};
+        for (int i = 0; i < 7; ++i)
             if ((ids[i] != 4 || g_langCsound) && ImGui::MenuItem(tabs[i])) { g_settingsOpen = true; g_settingsGoto = ids[i]; }
         ImGui::EndMenu();
     }
@@ -1055,6 +2084,7 @@ void drawConsolePanel(ImDrawList* dl, const PRect& r, ImU32 panel, ImU32 frame, 
     ImGui::SameLine();
     if (ImGui::SmallButton("Clear")) {
         g_log.clear();
+        g_logSel.clear();
         g_scErrorLogIndex = -1;
     }
     if (ImGui::BeginPopup("##consolefilter")) {
@@ -1145,6 +2175,32 @@ void drawConsolePanel(ImDrawList* dl, const PRect& r, ImU32 panel, ImU32 frame, 
         ImGui::PushStyleColor(ImGuiCol_Text, col);
         ImGui::TextUnformatted(l.text.c_str());
         ImGui::PopStyleColor();
+        // click a line to select it (Shift / Ctrl add more); Ctrl+C copies the selection
+        ImGui::PushID((int)li + 900000);
+        const ImVec2 la = ImGui::GetItemRectMin(), lb = ImGui::GetItemRectMax();
+        const bool sel = g_logSel.count(li) > 0;
+        if (sel) ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(r.a.x, la.y), ImVec2(r.b.x, lb.y), IM_COL32(80, 120, 200, 70));
+        if (ImGui::IsItemClicked(0) || (ImGui::IsMouseHoveringRect(ImVec2(r.a.x, la.y), ImVec2(r.b.x, lb.y)) && ImGui::IsMouseClicked(0) && ImGui::IsWindowHovered())) {
+            const ImGuiIO& io = ImGui::GetIO();
+            if (io.KeyShift && g_logAnchor < g_log.size()) { for (size_t k = std::min(g_logAnchor, li); k <= std::max(g_logAnchor, li); ++k) g_logSel.insert(k); }
+            else if (io.KeyCtrl) { if (sel) g_logSel.erase(li); else g_logSel.insert(li); g_logAnchor = li; }
+            else { g_logSel.clear(); g_logSel.insert(li); g_logAnchor = li; }
+        }
+        ImGui::PopID();
+    }
+    {   // copy / export
+        const bool hovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows);
+        if (hovered && ImGui::GetIO().KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_C, false)) consoleCopy(false);
+        if (hovered && ImGui::GetIO().KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_A, false)) { g_logSel.clear(); for (size_t k = 0; k < g_log.size(); ++k) g_logSel.insert(k); }
+        if (hovered && ImGui::IsMouseClicked(1)) ImGui::OpenPopup("##console_ctx");
+        if (ImGui::BeginPopup("##console_ctx")) {
+            if (ImGui::MenuItem("Copy selected lines", "Ctrl+C", false, !g_logSel.empty())) consoleCopy(false);
+            if (ImGui::MenuItem("Copy all shown")) consoleCopy(true);
+            if (ImGui::MenuItem("Select all", "Ctrl+A")) { g_logSel.clear(); for (size_t k = 0; k < g_log.size(); ++k) g_logSel.insert(k); }
+            ImGui::Separator();
+            if (ImGui::MenuItem("Export as text file...")) g_consoleExportOpen = true;
+            ImGui::EndPopup();
+        }
     }
     if (g_logAuto && g_logDirty) ImGui::SetScrollHereY(1.0f);
     g_logDirty = false;
@@ -1185,7 +2241,7 @@ void drawMeterPanel(float dt, float width, float belowH) {
         if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) g_meterW = 0.f;
         if (ImGui::IsItemActivated() && g_meterW <= 0.f) g_meterW = width / g_ui;
         if (active) g_meterW = std::min(700.f, std::max(120.f, g_meterW - ImGui::GetIO().MouseDelta.x / g_ui));
-        if (active || ImGui::IsItemHovered()) dl->AddLine(ImVec2(org.x + S(2), org.y + S(6)), ImVec2(org.x + S(2), org.y + av.y - S(6)), active ? IM_COL32(237, 128, 38, 255) : IM_COL32(150, 150, 160, 255), S(2));
+        if (active || ImGui::IsItemHovered()) dl->AddLine(ImVec2(org.x + S(2), org.y + S(6)), ImVec2(org.x + S(2), org.y + av.y - S(6)), active ? patchmap::liveCol() : IM_COL32(150, 150, 160, 255), S(2));
     }
     const ImVec2 mA(org.x + S(8), org.y + S(8)), mB(org.x + av.x - S(4), org.y + av.y - S(8));
     dl->AddRectFilled(mA, mB, panel, S(4));
@@ -1256,7 +2312,7 @@ void drawMonitorSplitter() {
     if (hovered || ImGui::IsItemActive()) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
-    const ImU32 color = ImGui::IsItemActive() ? IM_COL32(237, 128, 38, 255) :
+    const ImU32 color = ImGui::IsItemActive() ? patchmap::liveCol() :
                         (hovered ? IM_COL32(150, 150, 160, 255) : IM_COL32(75, 75, 84, 255));
     const float midY = (a.y + b.y) * 0.5f, midX = (a.x + b.x) * 0.5f;
     dl->AddLine(ImVec2(a.x, midY), ImVec2(b.x, midY), color, S(2));
@@ -1345,7 +2401,7 @@ void drawMonitor(float dt) {
         }
         const float lx = pr[ia].b.x + pad * 0.5f;
         dl->AddLine(ImVec2(lx, y0 + S(6)), ImVec2(lx, y1 - S(6)),
-                    active ? IM_COL32(237, 128, 38, 255) : (ImGui::IsItemHovered() ? IM_COL32(150, 150, 160, 255) : IM_COL32(60, 60, 68, 255)), S(2));
+                    active ? patchmap::liveCol() : (ImGui::IsItemHovered() ? IM_COL32(150, 150, 160, 255) : IM_COL32(60, 60, 68, 255)), S(2));
     }
 
     // ---------------- audio-rate analyzer: FFT, waveform, or spectrogram
@@ -2022,11 +3078,16 @@ void drawSettings() {
                 row("Output device");
                 if (devCombo("##out", s.outDev, g_outDevs, devTag)) syncOptionsFromSettings(s);
                 if (ImGui::IsItemHovered()) helpTip("The device that plays the sound (-odac). System default or None are possible.");
-                if (g_langCsound) {
-                    row("Input device");
-                    if (devCombo("##in", s.inDev, g_inDevs, devTag)) syncOptionsFromSettings(s);
-                    if (ImGui::IsItemHovered()) helpTip("Csound recording input, used by instruments such as inch / in.");
-                } else if (g_langPd) ImGui::TextDisabled("PD currently supports output only.");
+                row("Input device");
+                if (devCombo("##in", s.inDev, g_inDevs, devTag)) syncOptionsFromSettings(s);
+                if (ImGui::IsItemHovered()) helpTip("The soundcard input: recording and monitoring on sample tracks (R / I), and Csound inch / in, PD adc~, SC SoundIn.");
+                row("Record offset");
+                ImGui::SetNextItemWidth(S(120));
+                if (ImGui::InputInt("ms##recoff", &samplerec::recordOffsetMs(), 1, 10)) {
+                    samplerec::recordOffsetMs() = std::max(-500, std::min(500, samplerec::recordOffsetMs()));
+                    samplerec::saveRecordOffset();
+                }
+                if (ImGui::IsItemHovered()) helpTip("Recorded takes are moved earlier by the soundcard's input + output latency automatically. If takes still land late (or early), add (or subtract) milliseconds here. Saved for this computer.");
                 row("");
                 if (ImGui::Button("Refresh device list")) refreshAudioDevices(g_languageChoiceMade && g_langCsound);
                 row("Test sound");
@@ -2144,6 +3205,17 @@ void drawSettings() {
                 ImGui::EndTabItem();
             }
 
+            // ---------------------------------------------------------- MIDI
+            if (ImGui::BeginTabItem("MIDI", nullptr, g_settingsGoto == 7 ? ImGuiTabItemFlags_SetSelected : 0)) {
+                ImGui::TextColored(head, "MIDI");
+                drawMidiSettings();
+                ImGui::Spacing();
+                ImGui::TextDisabled("Everything MIDI goes through one place: controller tracks, this MIDI input, the virtual");
+                ImGui::TextDisabled("controller and the engines' MIDI out reach the VST tracks (their \"midi =\" routing line),");
+                ImGui::TextDisabled("Csound (massign / ctrl7 / sensekey), PD ([notein] [ctlin] [r caw-key]), SC (~cawmidiin, ~cawkey)");
+                ImGui::TextDisabled("and the MIDI output.");
+                ImGui::EndTabItem();
+            }
             // ---------------------------------------------------------- Programs
             if (ImGui::BeginTabItem("Programs", nullptr, g_settingsGoto == 1 ? ImGuiTabItemFlags_SetSelected : 0)) {
                 ImGui::TextColored(head, "PROGRAMS");
@@ -2816,3 +3888,260 @@ void drawHelpPanel() {
     ImGui::PopStyleColor();
 }
 #include "app.h"
+
+#include "app.h"
+// ---- Edit > Key commands...: every CAW shortcut in one list. Click a key and press the new
+// combination; Esc cancels, Backspace / Del clears it. Saved for this computer (~/.caw_keys).
+void drawKeyEditor() {
+    if (!g_keyEditorOpen) return;
+    static int listening = -1;
+    ImGui::SetNextWindowSize(ImVec2(S(520), S(560)), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin("Key commands###caw_keys", &g_keyEditorOpen, ImGuiWindowFlags_NoCollapse)) { ImGui::End(); return; }
+    static char filter[64] = "";
+    ImGui::SetNextItemWidth(S(220)); ImGui::InputTextWithHint("##key_filter", "search", filter, sizeof filter);
+    ImGui::SameLine();
+    if (ImGui::Button("Reset all")) { for (size_t i = 0; i < keys::table().size(); ++i) keys::table()[i] = keys::defs()[i].def; keys::save(); }
+    ImGui::Separator();
+    std::string f = filter; for (char& c : f) c = (char)std::tolower((unsigned char)c);
+    // the new combination while listening
+    if (listening >= 0) {
+        ImGuiIO& io = ImGui::GetIO();
+        for (int k = ImGuiKey_NamedKey_BEGIN; k < ImGuiKey_NamedKey_END; ++k) {
+            const ImGuiKey key = (ImGuiKey)k;
+            if (key == ImGuiKey_LeftCtrl || key == ImGuiKey_RightCtrl || key == ImGuiKey_LeftShift || key == ImGuiKey_RightShift ||
+                key == ImGuiKey_LeftAlt || key == ImGuiKey_RightAlt || key == ImGuiKey_LeftSuper || key == ImGuiKey_RightSuper ||
+                key == ImGuiKey_ReservedForModCtrl || key == ImGuiKey_ReservedForModShift || key == ImGuiKey_ReservedForModAlt || key == ImGuiKey_ReservedForModSuper ||
+                (key >= ImGuiKey_MouseLeft && key <= ImGuiKey_MouseWheelY)) continue;
+            if (!ImGui::IsKeyPressed(key, false)) continue;
+            if (key == ImGuiKey_Escape && !io.KeyCtrl && !io.KeyShift && !io.KeyAlt) { listening = -1; break; }
+            keys::Combo c; c.key = key; c.ctrl = io.KeyCtrl; c.shift = io.KeyShift; c.alt = io.KeyAlt;
+            if ((key == ImGuiKey_Backspace) && !io.KeyCtrl && !io.KeyShift && !io.KeyAlt) c.key = ImGuiKey_None;   // clear
+            keys::table()[(size_t)listening] = c;
+            keys::save();
+            listening = -1;
+            break;
+        }
+    }
+    g_vctlKeys = g_vctlKeys || listening >= 0;   // waiting for a combination: no shortcut runs meanwhile
+    if (ImGui::BeginTable("##keys_table", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerV, ImVec2(-1, -1))) {
+        ImGui::TableSetupColumn("Command", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Key", ImGuiTableColumnFlags_WidthFixed, S(150));
+        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, S(60));
+        ImGui::TableHeadersRow();
+        const char* group = "";
+        for (size_t i = 0; i < keys::defs().size(); ++i) {
+            const keys::Def& d = keys::defs()[i];
+            std::string name = d.name; for (char& c : name) c = (char)std::tolower((unsigned char)c);
+            if (!f.empty() && name.find(f) == std::string::npos) continue;
+            if (std::strcmp(group, d.group) != 0) {
+                group = d.group;
+                ImGui::TableNextRow(); ImGui::TableNextColumn(); ImGui::TextDisabled("%s", group);
+            }
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn(); ImGui::TextUnformatted(d.name);
+            ImGui::TableNextColumn();
+            // a combination used by another command is shown in orange
+            bool clash = false;
+            const keys::Combo& mine = keys::table()[i];
+            for (size_t j = 0; j < keys::table().size() && mine.key != ImGuiKey_None; ++j) {
+                const keys::Combo& o = keys::table()[j];
+                if (j != i && o.key == mine.key && o.ctrl == mine.ctrl && o.shift == mine.shift && o.alt == mine.alt) clash = true;
+            }
+            ImGui::PushID((int)i);
+            const std::string btn = listening == (int)i ? std::string("press a key...") : keys::text(mine);
+            if (clash) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.62f, 0.25f, 1.f));
+            if (ImGui::Button(btn.c_str(), ImVec2(-1, 0))) listening = (int)i;
+            if (clash) ImGui::PopStyleColor();
+            if (ImGui::IsItemHovered()) helpTip("%s", clash ? "Click, then press the new key combination. Orange: another command uses the same keys."
+                                                            : "Click, then press the new key combination (Esc cancels, Backspace clears).");
+            ImGui::TableNextColumn();
+            if (ImGui::SmallButton("default")) { keys::table()[i] = d.def; keys::save(); }
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
+    }
+    ImGui::End();
+    if (!g_keyEditorOpen) listening = -1;
+}
+
+#include "app.h"
+// ---- console text: what a line looks like in a copy / an export
+static std::string consoleLineText(const LogLine& l, bool withClip, bool withTime) {
+    std::string s;
+    if (withTime && l.playhead >= 0.0) s += "[" + timeText(l.playhead) + "] ";
+    if (withClip && !l.clip.empty()) s += l.clip + (l.line > 0 ? ":" + std::to_string(l.line) : std::string()) + "  ";
+    return s + l.text;
+}
+// Lines that pass a filter: kind 0 = what the console shows now, 1 everything, 2 errors only, 3 errors + warnings
+static bool consoleLinePasses(const LogLine& l, int kind, const std::string& clip) {
+    if (!clip.empty() && l.clip != clip) return false;
+    const bool warn = l.text.find("arning") != std::string::npos || l.text.find("WARNING") != std::string::npos;
+    if (kind == 0) return l.level >= g_logDetail && (!g_logProblems || l.level == kLogError) && (g_logClip.empty() || l.clip == g_logClip);
+    if (kind == 2) return l.level == kLogError;
+    if (kind == 3) return l.level == kLogError || warn;
+    return true;
+}
+void consoleCopy(bool allShown) {
+    std::string out;
+    for (size_t i = 0; i < g_log.size(); ++i) {
+        if (allShown ? !consoleLinePasses(g_log[i], 0, std::string()) : !g_logSel.count(i)) continue;
+        out += consoleLineText(g_log[i], true, false); out += '\n';
+    }
+    ImGui::SetClipboardText(out.c_str());
+}
+
+// ---- File > Export > Console... (and the console's right-click): which lines, what with them, where
+void drawConsoleExport() {
+    if (!g_consoleExportOpen) return;
+    static int kind = 0; static bool withClip = true, withTime = true, onlySel = false;
+    static std::string clip;
+    ImGui::SetNextWindowSize(ImVec2(S(420), 0), ImGuiCond_Appearing);
+    if (!ImGui::Begin("Export console###caw_console_export", &g_consoleExportOpen, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize)) { ImGui::End(); return; }
+    ImGui::TextDisabled("Which lines");
+    ImGui::RadioButton("As the console shows them now (detail + filter)", &kind, 0);
+    ImGui::RadioButton("Everything", &kind, 1);
+    ImGui::RadioButton("Errors only", &kind, 2);
+    ImGui::RadioButton("Errors and warnings", &kind, 3);
+    ImGui::Checkbox("Only the selected lines", &onlySel);
+    ImGui::SetNextItemWidth(S(220));
+    if (caw_ui::beginCombo("##ce_clip", clip.empty() ? "All clips" : clip.c_str())) {
+        if (ImGui::Selectable("All clips", clip.empty())) clip.clear();
+        for (const Track& t : g_proj.tracks) for (const Clip& c : t.clips) if (ImGui::Selectable(c.name.c_str(), clip == c.name)) clip = c.name;
+        ImGui::EndCombo();
+    }
+    ImGui::Separator();
+    ImGui::TextDisabled("Each line with");
+    ImGui::Checkbox("the clip name and code line", &withClip);
+    ImGui::Checkbox("the timeline time (when it came during play)", &withTime);
+    size_t n = 0;
+    for (size_t i = 0; i < g_log.size(); ++i) if ((!onlySel || g_logSel.count(i)) && consoleLinePasses(g_log[i], kind, clip)) ++n;
+    ImGui::Text("%zu lines", n);
+    if (ImGui::Button("Export...", ImVec2(S(120), 0)) && n > 0) {
+        std::string path = plat::chooseFile(true, "Export console", "Text file", {"txt", "log"}, "caw_console.txt");
+        if (!path.empty()) {
+            std::ofstream out(std::filesystem::u8path(path), std::ios::binary | std::ios::trunc);
+            out << "# CAW console - " << (g_projectPath.empty() ? std::string("(unsaved project)") : g_projectPath) << "\n";
+            for (size_t i = 0; i < g_log.size(); ++i)
+                if ((!onlySel || g_logSel.count(i)) && consoleLinePasses(g_log[i], kind, clip)) out << consoleLineText(g_log[i], withClip, withTime) << '\n';
+            logLine(out ? "[caw] Console exported: " + path + " (" + std::to_string(n) + " lines)" : "[caw] Console export failed: " + path);
+            g_consoleExportOpen = false;
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Copy", ImVec2(S(80), 0))) {
+        std::string o;
+        for (size_t i = 0; i < g_log.size(); ++i) if ((!onlySel || g_logSel.count(i)) && consoleLinePasses(g_log[i], kind, clip)) { o += consoleLineText(g_log[i], withClip, withTime); o += '\n'; }
+        ImGui::SetClipboardText(o.c_str());
+    }
+    ImGui::End();
+}
+
+#include "app.h"
+// ---- Score > Live: the overview score of the project in a window, with the playhead running across
+// it while the transport plays - you see where you are in the score as you hear it. The score is
+// rebuilt when the project changes (at most twice a second while you edit).
+static ImU32 primColor(uint32_t rgba) { return IM_COL32((rgba >> 24) & 255, (rgba >> 16) & 255, (rgba >> 8) & 255, rgba & 255); }
+static void drawScorePrims(ImDrawList* dl, const ScorePage& pg, ImVec2 o, float k) {
+    auto P = [&](float x, float y) { return ImVec2(o.x + x * k, o.y + y * k); };
+    for (const ScorePrim& p : pg.prims) {
+        const ImU32 st = primColor(p.stroke), fi = primColor(p.fill);
+        const float sw = std::max(0.6f, p.sw * k);
+        switch (p.kind) {
+        case ScorePrim::Line: if (p.stroke & 255) dl->AddLine(P(p.x, p.y), P(p.w, p.h), st, sw); break;
+        case ScorePrim::Rect:
+            if (p.fill & 255) dl->AddRectFilled(P(p.x, p.y), P(p.x + p.w, p.y + p.h), fi, p.round ? 3.f * k : 0.f);
+            if (p.stroke & 255) dl->AddRect(P(p.x, p.y), P(p.x + p.w, p.y + p.h), st, p.round ? 3.f * k : 0.f, 0, sw);
+            break;
+        case ScorePrim::Polygon: case ScorePrim::Polyline: {
+            std::vector<ImVec2> v;
+            for (size_t i = 0; i + 1 < p.pts.size(); i += 2) v.push_back(P(p.pts[i], p.pts[i + 1]));
+            if (v.size() < 2) break;
+            if (p.kind == ScorePrim::Polygon && (p.fill & 255)) {
+                if (primsConvex(v)) dl->AddConvexPolyFilled(v.data(), (int)v.size(), fi);
+                else {   // concave (score shapes): a triangle fan from the centre - close enough for a preview
+                    ImVec2 c(0, 0); for (const ImVec2& q : v) { c.x += q.x; c.y += q.y; }
+                    c.x /= (float)v.size(); c.y /= (float)v.size();
+                    for (size_t i = 0; i < v.size(); ++i) dl->AddTriangleFilled(c, v[i], v[(i + 1) % v.size()], fi);
+                }
+            }
+            if (p.stroke & 255) dl->AddPolyline(v.data(), (int)v.size(), st, p.kind == ScorePrim::Polygon ? ImDrawFlags_Closed : 0, sw);
+            break;
+        }
+        case ScorePrim::Circle: case ScorePrim::Ellipse: {
+            const ImVec2 c = P(p.x, p.y);
+            const float rx = p.w * k, ry = (p.kind == ScorePrim::Ellipse && p.h > 0 ? p.h : p.w) * k;
+            if (std::fabs(rx - ry) < 0.5f && std::fabs(p.angle) < 0.01f) {
+                if (p.fill & 255) dl->AddCircleFilled(c, rx, fi);
+                if (p.stroke & 255) dl->AddCircle(c, rx, st, 0, sw);
+            } else {
+                const float a = p.angle * 3.14159265f / 180.f, ca = std::cos(a), sa = std::sin(a);
+                std::vector<ImVec2> e;   // the ellipse as a polygon (works with every ImGui version)
+                for (int i = 0; i < 32; ++i) {
+                    const float u = 6.2831853f * (float)i / 32.f, ex = std::cos(u) * rx, ey = std::sin(u) * ry;
+                    e.push_back(ImVec2(c.x + ex * ca - ey * sa, c.y + ex * sa + ey * ca));
+                }
+                if (p.fill & 255) dl->AddConvexPolyFilled(e.data(), (int)e.size(), fi);
+                if (p.stroke & 255) dl->AddPolyline(e.data(), (int)e.size(), st, ImDrawFlags_Closed, sw);
+            }
+            break;
+        }
+        case ScorePrim::Text: {
+            const float size = std::max(5.f, p.size * k);
+            ImFont* font = ImGui::GetFont();
+            const ImVec2 ts = font->CalcTextSizeA(size, FLT_MAX, 0.f, p.text.c_str());
+            float x = o.x + p.x * k;
+            if (p.anchor == 1) x -= ts.x * 0.5f; else if (p.anchor == 2) x -= ts.x;
+            dl->AddText(font, size, ImVec2(x, o.y + p.y * k - size * 0.8f), (p.fill & 255) ? fi : IM_COL32(20, 20, 20, 255), p.text.c_str());
+            break;
+        }
+        }
+    }
+}
+
+void drawScoreLive() {
+    if (!g_scoreLiveOpen) return;
+    static std::vector<ScorePage> pages;
+    static std::string sig, err;
+    static double lastBuild = -10.0;
+    static bool follow = true;
+    static float zoom = 1.f;
+    ImGui::SetNextWindowSize(ImVec2(S(1100), S(640)), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin("Score - live###caw_score_live", &g_scoreLiveOpen, ImGuiWindowFlags_NoCollapse)) { ImGui::End(); return; }
+    // rebuild when the project changed
+    const std::string now = serializeProject(g_proj);
+    const double t = ImGui::GetTime();
+    if ((now != sig && t - lastBuild > 0.5) || pages.empty()) {
+        ScoreRenderOptions opt; opt.detailed = false; opt.spectrum = nullptr; opt.probe = nullptr;
+        std::vector<ScorePage> fresh; std::string e;
+        if (buildScorePages(g_proj, g_projectPath.empty() ? "Untitled" : std::filesystem::u8path(g_projectPath).stem().u8string(), opt, fresh, e)) { pages = std::move(fresh); err.clear(); }
+        else { pages.clear(); err = e; }
+        sig = now; lastBuild = t;
+    }
+    ImGui::Checkbox("Follow playhead", &follow);
+    ImGui::SameLine(); ImGui::SetNextItemWidth(S(140)); ImGui::SliderFloat("##live_zoom", &zoom, 0.5f, 4.f, "zoom %.1fx");
+    ImGui::SameLine(); ImGui::TextDisabled("%s  -  click the score to move the playhead", g_timelineRun ? "playing" : "stopped");
+    if (pages.empty()) { ImGui::TextColored(ImVec4(0.95f, 0.6f, 0.3f, 1.f), "No score: %s", err.c_str()); ImGui::End(); return; }
+    const ScorePage& pg = pages.front();
+    const ScoreTimeAxis ax = scoreOverviewAxis(g_proj);
+    ImGui::BeginChild("##live_canvas", ImVec2(-1, -1), false, ImGuiWindowFlags_HorizontalScrollbar);
+    const float availW = ImGui::GetContentRegionAvail().x;
+    const float k = availW / (float)pg.w * zoom;
+    const ImVec2 size((float)pg.w * k, (float)pg.h * k);
+    const ImVec2 o = ImGui::GetCursorScreenPos();
+    ImGui::InvisibleButton("##live_page", size);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(o, ImVec2(o.x + size.x, o.y + size.y), IM_COL32(250, 250, 248, 255));
+    drawScorePrims(dl, pg, o, k);
+    // the playhead on the score
+    const double tt = std::max(0.0, std::min(ax.end, g_play));
+    const float px = o.x + (float)(ax.left + tt * (ax.right - ax.left) / std::max(1e-6, ax.end)) * k;
+    dl->AddRectFilled(ImVec2(px - 1.5f, o.y), ImVec2(px + 1.5f, o.y + size.y), patchmap::liveCol(220));
+    dl->AddTriangleFilled(ImVec2(px - 6, o.y), ImVec2(px + 6, o.y), ImVec2(px, o.y + 9), patchmap::liveCol());
+    if (ImGui::IsItemClicked(0)) {   // click = move the playhead there
+        const double x = (ImGui::GetIO().MousePos.x - o.x) / k;
+        seekTimeline(std::max(0.0, std::min(ax.end, (x - ax.left) / (ax.right - ax.left) * ax.end)));
+    }
+    if (follow && zoom > 1.f && g_timelineRun) ImGui::SetScrollX(std::max(0.f, px - o.x - ImGui::GetWindowWidth() * 0.4f));
+    ImGui::EndChild();
+    ImGui::End();
+}

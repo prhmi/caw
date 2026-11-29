@@ -1,4 +1,5 @@
 #include "pd_backend.h"
+#include "engine_midi.h"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -71,6 +72,13 @@ void PdBackend::floatHook(const char* receiver,float value) {
             return;
         }
 }
+// libpd MIDI out -> engine_midi.h (the VST tracks). Velocity 0 from [noteout] is a note-off.
+void PdBackend::noteOutHook(int ch,int pitch,int vel){cawmidi::message((vel>0?0x90:0x80)|(ch&15),pitch,vel);}
+void PdBackend::ctlOutHook(int ch,int cc,int val){cawmidi::message(0xB0|(ch&15),cc,val);}   // libpd: (channel, controller, value)
+void PdBackend::polyOutHook(int ch,int pitch,int val){cawmidi::message(0xA0|(ch&15),pitch,val);}
+void PdBackend::bendOutHook(int ch,int val){const int v=std::max(0,std::min(16383,val+8192));cawmidi::message(0xE0|(ch&15),v&127,v>>7);}   // libpd bend is -8192..8191
+void PdBackend::pgmOutHook(int ch,int val){cawmidi::message(0xC0|(ch&15),val,0);}
+void PdBackend::touchOutHook(int ch,int val){cawmidi::message(0xD0|(ch&15),val,0);}
 void PdBackend::unbindOutputs() noexcept {
     if(unbind_)for(auto& binding:bindings_)if(binding.handle)unbind_(binding.handle);
     bindings_.clear();boundOutputs_.clear();pendingCount_=0;pendingDropped_=0;
@@ -225,7 +233,24 @@ bool PdBackend::openEngine(const std::string& libraryPath,int rate,int channels,
     setPrintHook_=reinterpret_cast<SetPrintHook>(symbol(library_,"libpd_set_printhook"));
     HookScope scope(this);
     if(setPrintHook_)setPrintHook_(printHook);
+    setNoteOutHook_=reinterpret_cast<SetHook3>(symbol(library_,"libpd_set_noteonhook"));
+    setCtlOutHook_=reinterpret_cast<SetHook3>(symbol(library_,"libpd_set_controlchangehook"));
+    setPolyOutHook_=reinterpret_cast<SetHook3>(symbol(library_,"libpd_set_polyaftertouchhook"));
+    setBendOutHook_=reinterpret_cast<SetHook2>(symbol(library_,"libpd_set_pitchbendhook"));
+    setPgmOutHook_=reinterpret_cast<SetHook2>(symbol(library_,"libpd_set_programchangehook"));
+    setTouchOutHook_=reinterpret_cast<SetHook2>(symbol(library_,"libpd_set_aftertouchhook"));
+    if(setNoteOutHook_)setNoteOutHook_(noteOutHook);
+    if(setCtlOutHook_)setCtlOutHook_(ctlOutHook);
+    if(setPolyOutHook_)setPolyOutHook_(polyOutHook);
+    if(setBendOutHook_)setBendOutHook_(bendOutHook);
+    if(setPgmOutHook_)setPgmOutHook_(pgmOutHook);
+    if(setTouchOutHook_)setTouchOutHook_(touchOutHook);
     noteOn_ = reinterpret_cast<NoteOn>(symbol(library_,"libpd_noteon"));
+    ccIn_=reinterpret_cast<In3>(symbol(library_,"libpd_controlchange"));
+    polyIn_=reinterpret_cast<In3>(symbol(library_,"libpd_polyaftertouch"));
+    bendIn_=reinterpret_cast<In2>(symbol(library_,"libpd_pitchbend"));
+    pgmIn_=reinterpret_cast<In2>(symbol(library_,"libpd_programchange"));
+    touchIn_=reinterpret_cast<In2>(symbol(library_,"libpd_aftertouch"));
     bind_=reinterpret_cast<Bind>(symbol(library_,"libpd_bind"));
     unbind_=reinterpret_cast<Unbind>(symbol(library_,"libpd_unbind"));
     setFloatHook_=reinterpret_cast<SetFloatHook>(symbol(library_,"libpd_set_floathook"));
@@ -277,6 +302,23 @@ bool PdBackend::noteOn(int channel,int pitch,int velocity,std::string& error) {
     }
     return true;
 }
+void PdBackend::midiIn(int status,int d1,int d2) noexcept {
+    HookScope scope(this);
+    if(!dsp_)return;
+    const int ty=status&0xF0,ch=status&15;
+    if(ty==0x90&&noteOn_)noteOn_(ch,d1,d2);
+    else if(ty==0x80&&noteOn_)noteOn_(ch,d1,0);
+    else if(ty==0xB0&&ccIn_)ccIn_(ch,d1,d2);
+    else if(ty==0xA0&&polyIn_)polyIn_(ch,d1,d2);
+    else if(ty==0xE0&&bendIn_)bendIn_(ch,((d2<<7)|d1)-8192);   // libpd bend: -8192..8191
+    else if(ty==0xC0&&pgmIn_)pgmIn_(ch,d1);
+    else if(ty==0xD0&&touchIn_)touchIn_(ch,d1);
+}
+void PdBackend::keyIn(int code,bool down) noexcept {
+    HookScope scope(this);
+    if(!dsp_||!number_)return;
+    number_(down?"caw-key":"caw-keyup",(float)code);
+}
 void PdBackend::close() noexcept {
     HookScope scope(this);
     unbindOutputs();
@@ -286,10 +328,17 @@ void PdBackend::close() noexcept {
     if(patch_ && close_) close_(patch_);
     patch_=nullptr;channels_=0;dollarZero_=0;
     if(setPrintHook_)setPrintHook_(nullptr);
+    if(setNoteOutHook_)setNoteOutHook_(nullptr);
+    if(setCtlOutHook_)setCtlOutHook_(nullptr);
+    if(setPolyOutHook_)setPolyOutHook_(nullptr);
+    if(setBendOutHook_)setBendOutHook_(nullptr);
+    if(setPgmOutHook_)setPgmOutHook_(nullptr);
+    if(setTouchOutHook_)setTouchOutHook_(nullptr);
+    setNoteOutHook_=setCtlOutHook_=setPolyOutHook_=nullptr;setBendOutHook_=setPgmOutHook_=setTouchOutHook_=nullptr;
     if(library_) unloadLibrary(library_);
     library_=nullptr;
     init_=nullptr;blockSize_=nullptr;initAudio_=nullptr;open_=nullptr;close_=nullptr;process_=nullptr;dollarZeroFn_=nullptr;
-    bang_=nullptr;number_=nullptr;noteOn_=nullptr;startMessage_=nullptr;addFloat_=nullptr;finishMessage_=nullptr;
+    bang_=nullptr;number_=nullptr;noteOn_=nullptr;ccIn_=nullptr;polyIn_=nullptr;bendIn_=nullptr;pgmIn_=nullptr;touchIn_=nullptr;startMessage_=nullptr;addFloat_=nullptr;finishMessage_=nullptr;
     bind_=nullptr;unbind_=nullptr;setFloatHook_=nullptr;setPrintHook_=nullptr;
     partialPrint_.clear();printLines_.clear();
 }

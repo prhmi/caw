@@ -1,4 +1,5 @@
 #pragma once
+#include "ctrl_bus.h"
 #include "pd_cables.h"
 #include "pd_daw_engine.h"
 #include <algorithm>
@@ -72,6 +73,13 @@ public:
     // CAW hub (caws/cawr): deliver shared bus values into every running PD clip
     // instance. Called on the Csound host worker between render blocks; a patch
     // that has no matching [r $0-cawr-<name>] simply ignores the message.
+    // CONTROL BUS -> every PD clip of the shared Csound+PD engine (called on its worker each block).
+    void deliverCtrl() {
+        ctrlIn_.drain([&](const ctrlbus::Msg& m){
+            for(auto& clip:sink_.clips)if(clip.pd){ if(m.key)clip.pd->keyIn(m.d1,m.down); else clip.pd->midiIn(m.status,m.d1,m.d2); }
+        });
+    }
+    ctrlbus::Reader ctrlIn_;
     void deliverHub(const std::map<std::string,double>& values) {
         std::string why;
         for(auto& clip:sink_.clips)if(clip.pd)

@@ -1,0 +1,543 @@
+CAW_PROJECT 69
+48000 32 2 0 1 440 512 2048 -1 -1 0 2 17 0
+9
+portaudio
+6
+csound
+10
+render.wav
+0
+
+0
+
+0
+
+0
+3
+TRACK 1 0 0 76 5949550
+5
+Metal
+0
+
+1
+0.0 20.0 0 101 1 0
+6
+Metal1
+454
+// SuperCollider: a rhythmic metallic texture, sent as AUDIO into the bus "metal"
+(
+{
+    var trig = Impulse.kr(LFNoise0.kr(0.5).range(3, 9));
+    var freq = TExpRand.kr(180, 1400, trig);
+    var sig  = Ringz.ar(Decay2.ar(trig, 0.002, 0.02) * PinkNoise.ar(0.4), [freq, freq * 1.502], 0.6) * 0.08;
+    ~cawbsend.("metal", sig);
+    Silent.ar(2)    // the function must end with a UGen: the sound goes out through the bus only
+}.play(target: ~cawgroup);
+)
+
+0
+
+1
+0
+0
+0
+0
+0
+0 0
+END_TRACK
+TRACK 2 0 0 76 15112778
+8
+TapeVerb
+0
+
+1
+0.0 22.0 0 201 1 0
+9
+TapeVerb1
+550
+; Csound: takes the SuperCollider texture from the bus "metal" and puts it through
+; a wobbling tape delay and a long reverb
+aL, aR cawbrecv "metal"
+aDL init 0
+aDR init 0
+kTime  = 0.375 + 0.02 * oscili:k(1, 0.13)
+aDL    vdelay3 aL + aDL * 0.55, a(kTime * 1000), 2000
+aDR    vdelay3 aR + aDR * 0.5,  a(kTime * 1333), 2000
+aDL    tone aDL, 3500
+aDR    tone aDR, 3200
+aRL, aRR reverbsc aL + aDL, aR + aDR, 0.93, 7000
+aEnv   linseg 0, 1, 1, p3 - 3, 1, 2, 0
+outch 1, (aL * 0.5 + aDL * 0.6 + aRL * 0.5) * aEnv, 2, (aR * 0.5 + aDR * 0.6 + aRR * 0.5) * aEnv
+
+0
+
+1
+0
+0
+0
+0
+0
+0 0
+END_TRACK
+TRACK 3 0 0 76 7320544
+5
+Drone
+0
+
+1
+0.0 22.0 0 301 1 0
+6
+Drone1
+187
+; a low drone under it
+kEnv linseg 0, 4, 0.13, p3 - 8, 0.13, 4, 0
+a1 vco2 kEnv, 55
+a2 vco2 kEnv, 55.4, 2, 0.3
+aF moogladder a1 + a2, 220 + 140 * oscili:k(1, 0.05), 0.4
+outch 1, aF, 2, aF
+
+0
+
+1
+0
+0
+0
+0
+0
+0 0
+END_TRACK
+SCORE 60 0 0
+10
+Metal rain
+11
+CAW example
+0
+
+0 0
+0
+
+0
+
+0 0
+0
+
+0
+
+0 0
+0
+
+0
+
+SCORE2 0 0 1 1 1 0
+0
+
+0 0
+0 0 0
+0
+
+0 0
+0 0 0
+0
+
+0 0
+0 0 0
+0
+
+SCORE3 0
+0 0
+0 0
+0 0
+SCORE4 0 4 4 0
+0
+
+0
+
+0
+
+0
+
+0
+
+0
+
+SCORE6 1
+0
+
+0
+
+0 0
+0 0 0
+0
+
+0 0
+0 0 0
+0
+
+0 0
+0 0 0
+SCORE7 0
+0
+0
+0
+TRACKS8
+5 0 0 1 0 0
+0 0 0 1 0 0
+0 0 0 1 0 0
+GRAPH1
+0 0 0
+0 0 0
+0 0 0
+GRAPH2
+0
+0
+0
+GRAPH3
+0
+0
+0
+MARKS2
+0
+0
+0
+MARKS3
+0
+0
+0
+MARKS4
+0
+0
+0
+MARKS5
+0
+0
+0
+MARKS6
+0
+0
+0
+AUTOLINE
+FOLDERS1
+0
+0
+0
+0
+INSERT1
+0
+
+0
+POOL2
+0
+SCORE8 0
+INSTR1
+0
+CLIPUI1
+0
+0
+0
+
+0
+0
+
+0
+0
+0
+
+0
+0
+
+0
+0
+0
+
+0
+0
+
+ORCHESTRA1
+0
+
+CAWSCORE1
+0
+0
+0
+VST3
+0 2
+0
+
+0
+
+0
+0 2
+0
+
+0
+
+0
+0 2
+0
+
+0
+
+0
+VSTIN2
+0
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+0 0
+0
+
+VSTINRX1
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+VSTOUTW1
+0
+0
+0
+VSTCH1
+0
+0 0 0 0 0 0 0 0 
+0
+0 0 0 0 0 0 0 0 
+0
+0 0 0 0 0 0 0 0 
+VSTROUTE1
+0
+
+0
+
+0
+
+VSTCID1
+0
+
+0
+
+0
+
+AUTOSAVE1 0 5
+MASTER1 1
+EXPORT1 2 24 320
+RENDERMODE1 0
+EXPORTRANGE1 0 0
+EXTENS1 0 0 0 0
+UIFONT1 17
+VSTPARAMS1
+0
+0
+0
+FFMPEG1
+0
+
+LOOP1 0 0 0
+AUDIO1
+1
+0
+
+0 1 0 1 0 0
+1
+0
+
+0 1 0 1 0 0
+1
+0
+
+0 1 0 1 0 0
+AUDIOR1
+1
+0 0
+1
+0 0
+1
+0 0
+VSTSTATE1
+0
+
+0
+
+0
+
+TRACKV1
+1
+1
+1
+MASTERFX1
+0 0
+
+0
+
+0
+
+0
+
+0 0
+
+0
+
+0
+
+0
+
+0 0
+
+0
+
+0
+
+0
+
+0 0
+
+0
+
+0
+
+0
+
+0 0
+
+0
+
+0
+
+0
+
+0 0
+
+0
+
+0
+
+0
+
+0 0
+
+0
+
+0
+
+0
+
+0 0
+
+0
+
+0
+
+0
+
+FREEZE1
+0 0
+
+0 0
+0 0
+
+0 0
+0 0
+
+0 0
+VSTCHANS1
+0
+0
+0
+VSTSYNC1
+0
+0
+0
+VSTBYPASS1
+0
+0
+0
+CTRL1
+0 0 100 0
+0 0 100 0
+0 0 100 0

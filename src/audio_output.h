@@ -110,6 +110,10 @@ struct CawAudioSettings {
     void* realtimeSourceContext = nullptr;
 };
 
+// The output latency of the soundcard stream that is open now (seconds, as PortAudio reports it).
+// One CAW stream at a time carries the mix, so one value. Read by the sample-track recorder.
+inline std::atomic<double>& cawOutputLatencySeconds() { static std::atomic<double> v{0.0}; return v; }
+
 class CawAudioOutput {
 public:
     CawAudioOutput() = default;
@@ -205,6 +209,7 @@ public:
         // actual rate in the description so the "playing through" log line exposes a mismatch.
         const PaStreamInfo* si = Pa_GetStreamInfo(stream_);
         actualRate_ = si ? (int)std::lround(si->sampleRate) : s.sampleRate;
+        cawOutputLatencySeconds().store(si && si->outputLatency > 0 ? si->outputLatency : 0.0, std::memory_order_relaxed);   // the recorder's latency compensation
         description_ += " @ " + std::to_string(actualRate_) + " Hz";
         if (actualRate_ != s.sampleRate)
             description_ += " (CAW asked for " + std::to_string(s.sampleRate) + " Hz - sounds are pitched/speed-shifted until the project rate matches)";

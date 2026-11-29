@@ -1,4 +1,6 @@
 #include "app.h"
+#include "touch_gestures.h"
+#include "key_commands.h"
 #include "caw_audio_bus.h"
 #include "caw_toggles.h"
 #ifndef NOMINMAX
@@ -164,6 +166,7 @@ void scRealtimeSource(void* context, float* output, unsigned long frames, int ch
         // A manual "Run clip" audition sounds without the transport: the effects wired to that
         // sample track must keep processing it (the idle gate otherwise stops them after 2.5 s).
         if (cawaudio::engine().manualAuditionActive()) vstSolo().keepAwake();
+        if (cawaudio::engine().monitorTrack() != 0) vstSolo().keepAwake();   // input monitoring: the effects on the monitored track keep running with the transport stopped
         vstSolo().renderMix(output, (int)frames, channels);   // SEPARATED ENGINES: the 4th engine always owns the VST graph
     }
 }
@@ -1081,6 +1084,7 @@ void openProjectPath(const std::string& path) {
 
 
 void newProject() {
+    sampleRecordTick();
     g_languageChoiceMade = false;
     g_chooseLanguages = true;
     g_opcodeProc.stop(); g_opcodeScanStarted = false; g_opcodeScanT = 0.f;
@@ -2150,6 +2154,7 @@ void wireVstUiHooks() {
         updateScSlotSuppress();   // an input switched on / off changes the consumed SC track slots
         ensureSampleEngineForVstInputs();   // the input may name a sample or locked source now
     };
+    vstui::pushEngineMidi = []() { engineMidiRefresh(); };
     vstui::pushVstWiring = []() {   // an input mode / name changed: re-route the effect now, no Run
         if (g_langVst && g_liveCsound && g_useCsoundApi) pushVstTapsToCsound();   // SEPARATED: taps only - the VST graph lives in the 4th engine
         if (g_vstEngineOn) vstSolo().setWiring(collectVstEngineJobs());
@@ -3129,6 +3134,8 @@ void appInit() {
     logLine("[caw] Engine paths: Pure Data = " + (g_pdLibraryPath.empty() ? std::string("(not found)") : g_pdLibraryPath) +
             " | sclang = " + (g_scLangPath.empty() ? std::string("(not found)") : g_scLangPath) +
             " | libscsynth = " + (g_scSynthPath.empty() ? std::string("(auto)") : g_scSynthPath));
+    loadMidiSettings();   // Settings > MIDI devices (~/.caw_midi)
+    keys::load();         // Edit > Key commands (~/.caw_keys)
     for (float& v : g_specSm) v = -120.f;
     historyReset();
     g_savedSnap = serializeProject(g_proj);
@@ -3162,6 +3169,8 @@ void appFrame(float dt, bool visible) {
         // invisible arrangement.
         updateMeters(dt);
         freezeTick();   // the freeze render pass keeps running while the window is minimized
+        sampleRecordTick();
+        controllerTick();
         updateRecording();
         vstui::serviceLearn(g_proj);
         vstui::captureParameters(g_proj);   // the editor idle tick + state poll keep running while minimized
@@ -3171,17 +3180,19 @@ void appFrame(float dt, bool visible) {
         tickAutosave(dt);
         return;
     }
-    const bool globalKeys = !io.WantTextInput && !g_textEditorFocused;  // code editors keep their own Ctrl+Z
-    if (io.KeyCtrl && !io.KeyShift && !io.KeyAlt && ImGui::IsKeyPressed(ImGuiKey_Q, false)) appRequestClose();
-    if (!io.WantTextInput && io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_S, false) && !freezeActive()) saveProject(false);   // a freeze render holds temporary mutes: no save while it runs
-    if (!io.WantTextInput && io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_O, false)) openProject();
-    if (!io.WantTextInput && io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_N, false)) newProject();
-    if (globalKeys && !soundEditorFocused() && io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Z, false)) {   // a focused sound editor undoes itself
-        if (io.KeyShift) redo(); else undo();
-    }
-    if (globalKeys && !soundEditorFocused() && io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Y, false)) redo();
-    if (globalKeys && io.KeyAlt && !io.KeyCtrl && !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_LeftArrow, false)) seekTimeline(0.0);   // Alt+Left = go to the beginning
-    if (globalKeys && !io.KeyCtrl && !io.KeyShift && !io.KeyAlt && ImGui::IsKeyPressed(ImGuiKey_F, false)) {   // F: follow the playhead on / off
+    if (!io.WantTextInput && keys::pressed(keys::Action::VirtualController)) toggleVirtualController();   // Alt+K: works always, it also ends the capture
+    const bool vctl = g_vctlKeys;   // the virtual controller owns the keyboard: no shortcut below runs
+    if (gesture::captured().load(std::memory_order_relaxed)) { io.MouseWheel = 0.f; io.MouseWheelH = 0.f; }   // the touchpad plays the controller, CAW does not scroll
+    const bool globalKeys = !vctl && !io.WantTextInput && !g_textEditorFocused;  // code editors keep their own Ctrl+Z
+    if (!vctl && keys::pressed(keys::Action::Quit)) appRequestClose();
+    if (!vctl && !io.WantTextInput && keys::pressed(keys::Action::Save) && !freezeActive()) saveProject(false);   // a freeze render holds temporary mutes: no save while it runs
+    if (!vctl && !io.WantTextInput && keys::pressed(keys::Action::Open)) openProject();
+    if (!vctl && !io.WantTextInput && keys::pressed(keys::Action::New)) newProject();
+    if (globalKeys && !soundEditorFocused() && keys::pressed(keys::Action::Undo)) undo();   // a focused sound editor undoes itself
+    if (globalKeys && !soundEditorFocused() && (keys::pressed(keys::Action::Redo) ||
+        (io.KeyCtrl && io.KeyShift && !io.KeyAlt && ImGui::IsKeyPressed(ImGuiKey_Z, false)))) redo();   // Ctrl+Shift+Z stays a fixed second redo
+    if (globalKeys && keys::pressed(keys::Action::GoToStart)) seekTimeline(0.0);
+    if (globalKeys && keys::pressed(keys::Action::Follow)) {   // follow the playhead on / off
         if (g_tlFollow == 0) g_tlFollow = g_tlFollowLast > 0 ? g_tlFollowLast : 2;
         else { g_tlFollowLast = g_tlFollow; g_tlFollow = 0; }
         logLine("[caw] Timeline follow: " + std::string(g_tlFollow == 0 ? "off" : g_tlFollow == 1 ? "page" : "timeline (playhead centered)") + ".");
@@ -3191,12 +3202,12 @@ void appFrame(float dt, bool visible) {
     // text widgets; g_codeTyping covers the code editors' own text areas). A clip window that is
     // merely SELECTED (focused, but the text cursor is not in its code area) does not block it -
     // clicking the window's title bar / fields leaves the window focused and Space still works.
-    if (ImGui::IsKeyPressed(ImGuiKey_Space, false)) {
-        const bool plain = !io.KeyCtrl && !io.WantTextInput && !g_codeTyping;
-        const bool withCtrl = io.KeyCtrl && !io.KeyShift && !io.KeyAlt;
-        if (plain || withCtrl) toggleTimelinePlay();
-    }
+    if (!vctl && !io.WantTextInput && !g_codeTyping && keys::pressed(keys::Action::Play)) toggleTimelinePlay();
+    if (!vctl && keys::get(keys::Action::Play).key == ImGuiKey_Space && io.KeyCtrl && !io.KeyShift && !io.KeyAlt &&
+        ImGui::IsKeyPressed(ImGuiKey_Space, false)) toggleTimelinePlay();   // Ctrl+Space plays even while typing (as before)
     updateMeters(dt);
+    sampleRecordTick();   // a sample-track take ends when the transport stops
+    controllerTick();     // controller tracks: playback, recording, MIDI routing
     freezeTick();   // the freeze render pass (a modal dialog shows its progress while it runs)
     if (g_scEngineOn) g_scEngine.setGain(1.f);   // the master chain applies the master gain on the device buffer (no double gain)
     updateRecording();
@@ -3337,6 +3348,11 @@ void appFrame(float dt, bool visible) {
     drawMidiEditor();
     drawMultiMidiEditor();
     drawSoundEditors();
+    drawSampleCodecs();
+    drawVirtualController();
+    drawKeyEditor();
+    drawConsoleExport();
+    drawScoreLive();
     vstui::drawWindows(g_proj);
     if (g_playing && g_useCsoundApi) g_apiProc.setMasterGain(g_proj.cs.masterGain);
     historyTick(dt);

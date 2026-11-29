@@ -141,7 +141,7 @@ struct IncludeAsset {
 struct CawParam  { std::string chn; double min, max, step; double value; };  // value = start value of the channel
 
 struct Track {
-    int kind = 0;                                    // 0 Csound, 1 marker, 2 graph, 3 VSTi, 4 VSTe, 5 SuperCollider, 6 Pure Data
+    int kind = 0;                                    // 0 Csound, 1 marker, 2 graph, 3 VSTi, 4 VSTe, 5 SuperCollider, 6 Pure Data, 7 sample, 8 controller
     int lang = 0;                                    // language of the template: always 0 = Csound
     double autoMin = 0.0, autoMax = 1.0;             // free automation (kind 2): value range
     std::vector<TrackMark> marks;                    // marker track (kind 1)
@@ -314,6 +314,14 @@ struct Track {
     int vstOutCh = 2;                                // legacy: output channel count 2 / 4 / 6 / 8 (now always 2)
     std::vector<std::string> vstPickName;            // automation lane name of each picked parameter (the clips of the track get one lane per name)
     int vstMidi = 2;                                 // VSTi: 0 = CAW MIDI clips, 1 = device MIDI, 2 = both
+    // CONTROLLER TRACK (kind 8, controller_track.h): MIDI + ASCII key events on the timeline. CC /
+    // bend / aftertouch data lives in t.automation lanes named "cc<N>", "bend", "at"; CAW lanes
+    // "caw:<Track>:P<N>" move P1..P8 of a VST track. Notes and keys are ctrlEvents.
+    struct CtrlEvent { double t = 0.0; int type = 0x90; int ch = 0; int a = 60; int b = 100; double dur = 0.25; };   // type 0x90 note, 0xC0 program, 0x100 key (a = code, dur = held)
+    std::vector<CtrlEvent> ctrlEvents;
+    int ctrlChannel = 0;                             // MIDI channel 0..15 of the track's notes / lanes (imported tracks keep their own per event)
+    bool ctrlRecord = false;
+    int scoreYSize = 100;                            // score: height of this track's lane in percent (50 .. 400), like an automation's Y size                         // armed: MIDI in + virtual controller are recorded while the transport plays
 };
 
 // A frozen track really plays (the WAV exists on disk and the engines skip it). Marker (1),

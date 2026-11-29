@@ -414,8 +414,8 @@ ParsedTrack parseCodeUncached(const std::string& instrName, const std::string& s
         while (std::getline(in, line)) {
             std::smatch m;
             static const std::regex recSend(R"re(^(\s*chnset\s+)([^,;]+?)(\s*,\s*)"rec"(.*)$)re");
-            static const std::regex writeSend(R"re(^(\s*)cawset\s+([^,;]+?)\s*,\s*"([^"]+)"(\s*(?:;.*)?)$)re");
-            static const std::regex hubSend(R"re(^(\s*)caws\s+([^,;]+?)\s*,\s*"([A-Za-z0-9_/-]+)"(\s*(?:;.*)?)$)re");
+            static const std::regex writeSend(R"re(^(\s*)cawset\s+([^;]+?)\s*,\s*"([^"]+)"(\s*(?:;.*)?)$)re");   // the value may hold commas: oscili:k(1, 0.1)
+            static const std::regex hubSend(R"re(^(\s*)caws\s+([^;]+?)\s*,\s*"([A-Za-z0-9_/-]+)"(\s*(?:;.*)?)$)re");   // the value may hold commas: oscili:k(1, 0.1)
             static const std::regex namedScore(R"re(^([ \t]*)cawscore[ \t]+"([^"\r\n]+)"[ \t]*,[ \t]*([^;]+?)([ \t]*(?:;.*)?)$)re");
             if (std::regex_match(line, m, namedScore)) {
                 const std::string name = m[2].str(), expr = m[3].str();
@@ -860,6 +860,8 @@ std::string buildOptions(const CsoundSettings& s, const std::string& mode) {
                 }
             opts = joinWords(w);
         }
+        // ENGINE MIDI: -M / -Q are NOT written here. The Csound host (csound_api_runner.cpp) sets them
+        // itself, together with its MIDI callbacks, only when the loaded Csound has those callbacks.
         return opts;
     }
     // CAW owns offline audio output and writes the chosen file itself.
@@ -869,7 +871,7 @@ std::string buildOptions(const CsoundSettings& s, const std::string& mode) {
 std::vector<std::string> engineClipNames(const Project& p) {
     std::vector<std::string> out;
     std::unordered_set<std::string> seen;
-    for (const Track& t : p.tracks) if (t.kind != 5 && t.kind != 6 && t.kind != 7)
+    for (const Track& t : p.tracks) if (t.kind != 5 && t.kind != 6 && t.kind != 7 && t.kind != 8)
         for (const Clip& c : t.clips)
             if (seen.insert(c.name).second) out.push_back(c.name);
     return out;
@@ -895,7 +897,7 @@ std::string engineFilePrefix() {   // the command files: <prefix>serial.txt and 
 std::vector<std::string> engineChannelNames(const Project& p) {
     std::vector<std::string> out;
     std::unordered_set<std::string> seen;
-    for (const Track& t : p.tracks) if (t.kind != 5 && t.kind != 6 && t.kind != 7)
+    for (const Track& t : p.tracks) if (t.kind != 5 && t.kind != 6 && t.kind != 7 && t.kind != 8)
         for (const Clip& c : t.clips)
             for (const CawParam& prm : parseClip(c).params) {
                 const std::string n = channelName(c.name, prm.chn);
@@ -930,7 +932,7 @@ std::vector<TimelineEvent> timelineEvents(const Project& p, double from, bool in
     bool anySolo = false;
     for (const Track& t : p.tracks) if (t.solo && !t.muted) anySolo = true;
     for (const Track& t : p.tracks) {
-        if (t.kind == 5 || t.kind == 6 || t.kind == 7) continue; // hosted elsewhere (PD / SC / sample engine), never a Csound source
+        if (t.kind == 5 || t.kind == 6 || t.kind == 7 || t.kind == 8) continue; // hosted elsewhere (PD / SC / sample engine / controller), never a Csound source
         const bool audible = !t.muted && (!anySolo || t.solo) && !trackFrozen(t);   // frozen: no Csound events run for this track (the WAV carries the sound)
         std::vector<ParsedTrack> parsed;
         for (const Clip& c : t.clips) parsed.push_back(parseClipForTrack(c, t));
@@ -1384,7 +1386,7 @@ std::string buildCsd(const Project& p, const std::string& mode, double fromTime,
     std::vector<ProbeStream> probeData;
     std::set<std::string> busDeclared;
     if (tap) {   // meter buses must exist before the instruments that write to them
-        for (const Track& t : p.tracks) if (t.kind != 5 && t.kind != 6 && t.kind != 7)
+        for (const Track& t : p.tracks) if (t.kind != 5 && t.kind != 6 && t.kind != 7 && t.kind != 8)
             for (const Clip& c : t.clips) {
                 if (!busDeclared.insert(c.name).second) continue;
                 // ALL EIGHT channels of every clip, whatever the code writes today: a LIVE code
@@ -1422,7 +1424,7 @@ std::string buildCsd(const Project& p, const std::string& mode, double fromTime,
         if (vt.kind == 4 && !vt.vstPath.empty()) vstGateIds.push_back(vt.id);
     if (!vstGateIds.empty()) {   // declare the gate channels up front (chnk default = 0 = source audible)
         std::set<std::string> gateDecl;
-        for (const Track& t : p.tracks) if (t.kind != 5 && t.kind != 6 && t.kind != 7)
+        for (const Track& t : p.tracks) if (t.kind != 5 && t.kind != 6 && t.kind != 7 && t.kind != 8)
             for (const Clip& c : t.clips) {
                 if (!gateDecl.insert(c.name).second) continue;
                 for (int id : vstGateIds)
@@ -1644,7 +1646,7 @@ std::string buildCsd(const Project& p, const std::string& mode, double fromTime,
                     for (int c = 1; c <= lm.channels; ++c) {
                         std::string sum;
                         std::set<std::string> seen;
-                        if (t.kind != 3 && t.kind != 4 && t.kind != 5 && t.kind != 6 && t.kind != 7) for (const Clip& clip : t.clips) {
+                        if (t.kind != 3 && t.kind != 4 && t.kind != 5 && t.kind != 6 && t.kind != 7 && t.kind != 8) for (const Clip& clip : t.clips) {
                             if (!seen.insert(clip.name).second) continue;
                             if (parseClip(clip, true).outChannels < c) continue;
                             sum += (sum.empty() ? "" : " + ") + std::string("gaCawT_") + clip.name + "_" + std::to_string(c);
@@ -1666,7 +1668,7 @@ std::string buildCsd(const Project& p, const std::string& mode, double fromTime,
             }
             for (const std::string& name : busDeclared) {
                 int ch = 0;
-                for (const Track& t : p.tracks) if(t.kind != 5 && t.kind != 6 && t.kind != 7) for (const Clip& c : t.clips) if (c.name == name) ch = std::max(ch, parseClip(c, true).outChannels);
+                for (const Track& t : p.tracks) if(t.kind != 5 && t.kind != 6 && t.kind != 7 && t.kind != 8) for (const Clip& c : t.clips) if (c.name == name) ch = std::max(ch, parseClip(c, true).outChannels);
                 for (int c = 1; c <= ch; ++c) mon << "gaCawT_" << name << "_" << c << " = 0\n";
             }
             // Legacy scope data is only needed by the text fallback.
@@ -1862,7 +1864,7 @@ std::string buildCsd(const Project& p, const std::string& mode, double fromTime,
         }
         for (const std::string& name : busDeclared) {   // the buses are summed anew in every control period
             int ch = 0;
-            for (const Track& t : p.tracks) if(t.kind != 5 && t.kind != 6 && t.kind != 7) for (const Clip& c : t.clips) if (c.name == name) ch = std::max(ch, parseClip(c, true).outChannels);
+            for (const Track& t : p.tracks) if(t.kind != 5 && t.kind != 6 && t.kind != 7 && t.kind != 8) for (const Clip& c : t.clips) if (c.name == name) ch = std::max(ch, parseClip(c, true).outChannels);
             for (int c = 1; c <= ch; ++c) o << "gaCawT_" << name << "_" << c << " = 0\n";
         }
         o << "endin\n\n";
@@ -1882,7 +1884,7 @@ std::string buildCsd(const Project& p, const std::string& mode, double fromTime,
 
 std::vector<std::string> recClipNames(const Project& p) {
     std::vector<std::string> out;
-    for (const Track& t : p.tracks) if (t.kind != 5 && t.kind != 6 && t.kind != 7)
+    for (const Track& t : p.tracks) if (t.kind != 5 && t.kind != 6 && t.kind != 7 && t.kind != 8)
         for (const Clip& c : t.clips)
             if (parseClip(c).hasRec && std::find(out.begin(), out.end(), c.name) == out.end()) out.push_back(c.name);
     return out;
@@ -1891,7 +1893,7 @@ std::vector<std::string> recClipNames(const Project& p) {
 std::vector<CawWriteTarget> cawWriteTargets(const Project& p) {
     std::vector<CawWriteTarget> out;
     std::set<std::pair<std::string, std::string>> seen;
-    for (const Track& t : p.tracks) if (t.kind != 5 && t.kind != 6 && t.kind != 7) for (const Clip& c : t.clips)
+    for (const Track& t : p.tracks) if (t.kind != 5 && t.kind != 6 && t.kind != 7 && t.kind != 8) for (const Clip& c : t.clips)
         for (const std::string& channel : parseClip(c).writeChannels)
             if (seen.insert({c.name, channel}).second) out.push_back({c.name, channel});
     return out;

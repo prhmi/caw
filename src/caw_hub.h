@@ -5,6 +5,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include "patch_activity.h"
 
 // CAW's shared message bus behind the caws (send) and cawr (receive) clip
 // commands. One named number per name: Csound clips read and write it as the
@@ -19,6 +20,7 @@ public:
     void send(const std::string& name,double value) {
         if(name.empty()||name.size()>120||!std::isfinite(value))return;
         {std::lock_guard<std::mutex> lock(mutex_);double& slot=values_[name];if(slot==value)return;slot=value;}
+        patchact::hit(1,name);   // Map score > Live
         revision_.fetch_add(1,std::memory_order_release);
     }
     // Consumer side: pass the revision you saw last; when something changed the

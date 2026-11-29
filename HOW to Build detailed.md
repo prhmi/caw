@@ -1,6 +1,6 @@
 # How to build CAW (detailed)
 
-This is the **detailed** guide: every step, with what each script does inside. For the short version, see [HOW to Build.md](HOW%20to%20Build.md).
+This is the **detailed** guide: every step, with what each script does inside. For the short version, see [HOW to Build.md](HOW%20to%20Build.md). For using CAW, see [HOW to work with CAW.md](HOW%20to%20work%20with%20CAW.md).
 
 It builds CAW and the sound engines it uses, on **Windows**, **Linux** and **macOS**.
 
@@ -8,14 +8,16 @@ CAW is one program. The engines are libraries it loads **at run time**, so you c
 
 | Part | Needed for | Built by |
 |---|---|---|
-| **CAW** (+ VST3 host) | everything | `build.bat` / `build.sh` |
+| **CAW** (+ VST3 host, MIDI devices) | everything | `build.bat` / `build.sh` |
 | **Csound 7** | Csound tracks, offline render of Csound clips | `BUILD-CSOUND` / `build-csound.sh` |
 | **Pure Data** (libpd, `MULTI=true`) | PD tracks | `BUILD-LIBPD` / `build-libpd.sh` |
 | **SuperCollider** (CAW's own build) | SC tracks | `BUILD-LIBSCSYNTH` / `build-supercollider.sh` |
 
-The engines are **independent**. Each is a separate library with its own build script, so build only those you need, one at a time. On Linux/macOS, `build-engines.sh` can also run all three in one go. Without an engine, CAW still runs; its tracks just say the engine wasn't found. VST and sample tracks need no engine.
+The engines are **independent**. Each is a separate library with its own build script, so build only those you need, one at a time. On Linux/macOS, `build-engines.sh` can also run all three in one go. Without an engine, CAW still runs; its tracks just say the engine wasn't found. VST, sample and controller tracks need no engine.
 
-> **Status:** the Windows build of CAW is the tested one. The Linux build of CAW has been built and run on Ubuntu 24.10. These parts are new and not fully tested yet: the engine scripts for Windows, the Linux SuperCollider script, the VST3 editor windows on Linux (X11) and macOS (Cocoa), the Linux/macOS packages, and everything on macOS. If a step fails, the log tells you why (see [When something fails](#when-something-fails)).
+CAW's own build also downloads and builds Dear ImGui, PortAudio, GLFW, the VST3 SDK, **RtMidi** (MIDI in / out devices; on Linux it needs `libasound2-dev`) and, on Windows, FFmpeg. To build without MIDI devices, add `-DCAW_RTMIDI=OFF`.
+
+> **Status:** the Windows build of CAW is the tested one. The Linux build of CAW has been built and run on Ubuntu 24.10. These parts are new and not fully tested yet: the engine scripts for Windows, the Linux SuperCollider script, the VST3 editor windows on Linux (X11) and macOS (Cocoa), the Linux/macOS packages, MIDI devices, and everything on macOS. If a step fails, the log tells you why (see [When something fails](#when-something-fails)).
 
 ---
 
