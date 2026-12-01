@@ -8,7 +8,7 @@
 
 Each one bundles CAW together with **Csound 7**, **libpd** and **CAW's SuperCollider**, so users install nothing else. Build CAW and the engines first (see `HOW to Build.md`). Step 1 warns about anything missing.
 
-**Windows:** copy your Inno Setup script `CAW-Setup.iss` into `installer\`. It isn't in this repository yet.
+**Windows:** `CAW-Setup.iss` is in `installer\` (Inno Setup 6). It wipes `SuperCollider\`, `PureData\` and `Csound\` under the install folder before copying in the new build, so a second install (or an update to a newer SuperCollider/Csound/libpd) never leaves an old DLL or class-library file mixed in with the new ones - that mismatch is what causes errors like SuperCollider's "There is a discrepancy". Edit the version number near the top of the file before each release.
 
 CAW looks for the bundled engines next to itself first:
 

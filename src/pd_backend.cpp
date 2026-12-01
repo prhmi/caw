@@ -1,5 +1,6 @@
 #include "pd_backend.h"
 #include "engine_midi.h"
+#include "crash_dump.h"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -269,7 +270,12 @@ bool PdBackend::processTick(float* output,std::string& error,const float* input,
     const int wide=kTrackSlots+kCableOutChannels;   // dac~ 1..8 track, dac~ 9..24 cables (fixed, whatever the track width)
     if(wideOut_.size()<(size_t)(64*wide))wideOut_.assign((size_t)(64*wide),0.f);
     HookScope scope(this);
-    if(process_(1,input?input:silence.data(),wideOut_.data())!=0){error="libpd audio processing failed.";return false;}
+    // SAFETY NET: libpd runs third-party externals and a hand-made patch on the real-time audio
+    // thread. A fault in there is caught and this block is silenced instead of taking CAW down.
+    int procResult = -1;
+    const bool ok = cawcrash::guardedCall("Pure Data", [&] { procResult = process_(1,input?input:silence.data(),wideOut_.data()); });
+    if(!ok){error="Pure Data faulted while processing audio - the block was silenced (see the console / caw_crash.txt).";wideOut_.assign(wideOut_.size(),0.f);}
+    else if(procResult!=0){error="libpd audio processing failed.";return false;}
     for(int f=0;f<tickFrames();++f) {
         const float* src=wideOut_.data()+(size_t)f*wide;
         for(int c=0;c<channels_;++c){const float v=src[c];output[(size_t)f*channels_+c]=std::isfinite(v)?v:0.f;}

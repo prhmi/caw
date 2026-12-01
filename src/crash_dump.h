@@ -95,5 +95,53 @@ inline void install() {
     });
 }
 
+// ENGINE SAFETY NET: one audio block of Csound / Pure Data / SuperCollider runs inside this on the
+// real-time audio thread. An access violation / stack overflow / fp exception inside the engine
+// library (a bad opcode, a corrupt patch, a broken build) is caught here instead of taking the whole
+// app down with it: the block is silenced, the fault is recorded (rate-limited), and CAW keeps running
+// so the user can turn that engine off instead of losing the project. No C++ objects inside the
+// __try (SEH requirement) - the lambda itself must not throw or unwind.
+inline int guardedExceptionFilter(unsigned code) {
+    return (code == 0xC0000005 || code == 0xC0000374 || code == 0xC00000FDu || code == 0xC0000094u || code == 0xC0000095u)
+        ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH;
+}
+inline void guardedRecord(const char* engineName, unsigned code) {
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+        const std::string base = exeDir();
+        if (!base.empty()) {
+            if (FILE* f = fopen((base + "caw_crash.txt").c_str(), "a")) {
+                std::fprintf(f, "CAW crash (%s engine block, recovered): code=0x%08x pid=%lu\n", engineName, code,
+                             static_cast<unsigned long>(GetCurrentProcessId()));
+                std::fclose(f);
+            }
+        }
+    }
+    if (sehConsole) sehConsole(std::string("[caw] ") + engineName +
+        " faulted inside one audio block (access violation) - CAW recovered, silenced this block, and kept running. "
+        "If this keeps happening, turn " + engineName + " off in Settings > Engines until the cause is fixed.");
+}
+template <class Fn>
+inline bool guardedCall(const char* engineName, Fn&& fn) {
+    unsigned code = 0;
+    __try {
+        fn();
+        return true;
+    } __except ((code = GetExceptionCode(), guardedExceptionFilter(code))) {
+        guardedRecord(engineName, code);
+        return false;
+    }
+}
+
+}   // namespace cawcrash
+#else
+namespace cawcrash {
+// Non-Windows: no SEH. A C++ exception from the engine is still caught (safe); a hard fault
+// (SIGSEGV) is not - POSIX has no portable "catch and resume" for that. The real-time path still
+// gets the exception guard so a thrown C++ exception never reaches std::terminate from here.
+template <class Fn>
+inline bool guardedCall(const char* /*engineName*/, Fn&& fn) {
+    try { fn(); return true; } catch (...) { return false; }
+}
 }   // namespace cawcrash
 #endif

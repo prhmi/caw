@@ -1,6 +1,7 @@
 #pragma once
 #include "caw_audio_bus.h"
 #include "caw_audio_in.h"
+#include "crash_dump.h"
 #include <mutex>
 
 #include "process_quote.h"
@@ -253,6 +254,10 @@ public:
         const auto pumpEx = pumpEx_;
         void* world = world_.load(std::memory_order_acquire);
         std::array<float, maxTrackSlots * slotStride> trackMeters{};
+        // SAFETY NET: the block below calls straight into libscsynth (a separately built, possibly
+        // mismatched or buggy library) on the real-time audio thread. A fault in there is caught and
+        // the block is silenced instead of taking CAW down - see crash_dump.h.
+        const bool ok = cawcrash::guardedCall("SuperCollider", [&] {
         if (pump && world) {
             if (pumpEx) {   // always per slot: CAW mixes the slots itself, so the track fader applies
                 // Per-track pass: each slot's raw stereo bus lands in its scratch buffer, handed to
@@ -329,6 +334,8 @@ public:
                      trackMeters.data(), maxTrackSlots);
             }
         }
+        });
+        if (!ok) { std::fill(output, output + static_cast<size_t>(frames) * channels, 0.f); trackMeters.fill(0.f); }
         const float gain = gain_.load(std::memory_order_relaxed);
         if (gain != 1.f) for (size_t i = 0; i < static_cast<size_t>(frames) * channels; ++i) output[i] *= gain;
         for (int slot = 0; slot < maxTrackSlots; ++slot)

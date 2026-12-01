@@ -52,6 +52,8 @@ This guide explains how to use CAW: the first steps, every kind of track, the cl
 
 **The virtual soundcard:** every engine writes into the project's channels `out1…outN` (1–64). They're mixed once, put through the master volume and master FX, and sent to the audio device. If the device has fewer outputs, the extra channels fold onto it: channel k plays on output k mod N (on stereo, `out3 → out1`, `out4 → out2`).
 
+**If an engine faults** (a bad build, a broken plugin, a corrupt patch) while DSP is on, CAW catches it instead of crashing: that one audio block goes silent, the console says which engine faulted, and a line is added to `caw_crash.txt` next to `caw.exe`. The app keeps running - turn the engine off in Settings > Engines if it keeps happening, and send `caw_crash.txt` (and `caw_crash.dmp` if present) when reporting it.
+
 ---
 
 ## 3. Track kinds
