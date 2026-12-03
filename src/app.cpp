@@ -1273,15 +1273,30 @@ std::string writePrivateSclangConf() {
     auto addExclude = [&](const std::string& base) {
         if (!base.empty()) conf += "  - \"" + forward(base) + "/SuperCollider/Extensions\"\n";
     };
+    auto addExcludePath = [&](const std::string& full) {
+        if (!full.empty()) conf += "  - \"" + forward(full) + "\"\n";
+    };
     if (plat::isWindows) {
         addExclude(plat::getEnv("LOCALAPPDATA"));
         addExclude(plat::getEnv("APPDATA"));
+        // The machine-wide (all users) Extensions folder: written by ANY separately installed
+        // SuperCollider on this PC (not just the current user's), independent of excludeDefaultPaths.
+        // A friend with his own SuperCollider install hits exactly this: sclang still compiles
+        // whatever is in here, and it can clash with CAW's own driver classes (CAWNrt.sc) or simply
+        // be incompatible with the SC version CAW ships - silent failure or no audio, not a clean error.
+        addExclude(plat::getEnv("PROGRAMDATA"));
+        addExcludePath("C:/ProgramData/SuperCollider/Extensions");   // PROGRAMDATA is usually unset; this is its fixed real path
     } else {
         const std::string home = plat::getEnv("HOME");
         if (!home.empty()) {
             conf += "  - \"" + forward(home) + "/.local/share/SuperCollider/Extensions\"\n";
             conf += "  - \"" + forward(home) + "/Library/Application Support/SuperCollider/Extensions\"\n";
         }
+        // The machine-wide (all users) Extensions folders a separate system SuperCollider install
+        // can write to on Linux / macOS - the same class of problem as ProgramData on Windows.
+        addExcludePath("/usr/share/SuperCollider/Extensions");
+        addExcludePath("/usr/local/share/SuperCollider/Extensions");
+        addExcludePath("/Library/Application Support/SuperCollider/Extensions");
     }
     conf += "postfixHead: []\n";
     const auto path = dir / "caw_sclang_conf.yaml";
@@ -1289,7 +1304,7 @@ std::string writePrivateSclangConf() {
     if (!out) { logLine("[caw] Could not write the private SuperCollider configuration (working directory not writable)."); return std::string(); }
     out << conf;
     logLine("[caw] SuperCollider private config: " + path.u8string() +
-            " - your own SuperCollider install, quarks and Extensions are not read or modified.");
+            " - your own SuperCollider install, quarks and Extensions (per-user AND machine-wide) are not read or modified.");
     return path.u8string();
 }
 
