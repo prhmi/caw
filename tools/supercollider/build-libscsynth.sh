@@ -54,14 +54,15 @@ else
     grep -q 'AUDIOAPI MATCHES "^(external|' "$f" || \
       sed -i.bak 's/AUDIOAPI MATCHES "^(/AUDIOAPI MATCHES "^(external|/' "$f"
   done
+  # (text goes through ENVIRON, not awk -v: macOS awk rejects newlines in -v values)
   # insert_before FILE REGEX TEXT : put TEXT on its own lines before the FIRST line matching REGEX
   insert_before() {
-    awk -v re="$2" -v txt="$3" 'BEGIN{done=0} { if (!done && $0 ~ re) { print txt; done=1 } print } END{ if (!done) exit 3 }' "$1" > "$1.new" \
+    RE="$2" TXT="$3" awk 'BEGIN{re=ENVIRON["RE"]; txt=ENVIRON["TXT"]; done=0} { if (!done && $0 ~ re) { print txt; done=1 } print } END{ if (!done) exit 3 }' "$1" > "$1.new" \
       && mv "$1.new" "$1" || { rm -f "$1.new"; return 1; }
   }
   # insert_after_last FILE REGEX TEXT : put TEXT after the LAST line matching REGEX
   insert_after_last() {
-    awk -v re="$2" -v txt="$3" '{ l[NR]=$0; if ($0 ~ re) last=NR } END{ if (!last) exit 3; for (i=1;i<=NR;i++){ print l[i]; if (i==last) print txt } }' "$1" > "$1.new" \
+    RE="$2" TXT="$3" awk 'BEGIN{re=ENVIRON["RE"]; txt=ENVIRON["TXT"]} { l[NR]=$0; if ($0 ~ re) last=NR } END{ if (!last) exit 3; for (i=1;i<=NR;i++){ print l[i]; if (i==last) print txt } }' "$1" > "$1.new" \
       && mv "$1.new" "$1" || { rm -f "$1.new"; return 1; }
   }
   F=server/scsynth/CMakeLists.txt
@@ -93,16 +94,23 @@ EXTRA=()
 [ "$OS" = "Darwin" ] && EXTRA+=(-DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 -DSC_ABLETON_LINK=OFF)
 cmake -S . -B "$BUILD" -DCMAKE_BUILD_TYPE=Release \
   -DSC_QT=OFF -DSC_IDE=OFF -DSC_ED=OFF -DSC_EL=OFF -DSC_VIM=OFF -DSUPERNOVA=OFF \
-  -DLIBSCSYNTH=ON -DAUDIOAPI=external -DNO_X11=ON -DSC_HIDAPI=OFF \
+  -DLIBSCSYNTH=ON -DAUDIOAPI=external -DNO_X11=ON -DSC_HIDAPI=OFF -DBUILD_TESTING=OFF \
   -DCMAKE_INSTALL_PREFIX="$OUT" "${EXTRA[@]}"
-cmake --build "$BUILD" -j "$JOBS"
+# -k: keep going past a target we do not need (SuperCollider's own tests / extras can fail on a new compiler);
+# what CAW needs is checked below (libscsynth, sclang, scsynth, plugins).
+BLOG="$BUILD/caw_build.log"
+if ! cmake --build "$BUILD" -j "$JOBS" -- -k 2>&1 | tee "$BLOG"; then :; fi
+if grep -Eq '\*\*\* \[|error:' "$BLOG"; then
+  echo; echo "  [note] some targets failed - first errors (CAW only needs libscsynth, sclang, scsynth and the plugins):"
+  grep -E 'error:|\*\*\* \[' "$BLOG" | head -8 | sed 's/^/         /'
+fi
 
 step "Collect the runtime"
 rm -rf "$OUT"
 # Install into $OUT (the prefix compiled into sclang / scsynth): share/SuperCollider/SCClassLibrary and
 # lib/SuperCollider/plugins are where they look by default. A runtime without them gives
 # "ERROR: There is a discrepancy" in sclang and missing UGens in scsynth.
-cmake --install "$BUILD"
+cmake --install "$BUILD" || echo "  [note] cmake --install reported errors - checking what was produced"
 mkdir -p "$OUT/SuperCollider"
 R="$OUT/SuperCollider"
 lib=$(find "$BUILD" -name 'libscsynth.so*' -o -name 'libscsynth*.dylib' | grep -v '\.a$' | head -1)
@@ -116,6 +124,8 @@ done
 cp -R SCClassLibrary "$R/"
 mkdir -p "$R/plugins"
 find "$BUILD/server/plugins" \( -name '*.so' -o -name '*.scx' \) -exec cp {} "$R/plugins/" \; 2>/dev/null || true
+nplug=$(ls "$R/plugins" | wc -l | tr -d ' ')
+[ "$nplug" -gt 5 ] && echo "  [ok]   $nplug UGen plugins" || echo "  [warn] only $nplug UGen plugins were built - many UGens would be missing"
 cp COPYING "$R/SuperCollider-LICENSE.txt" 2>/dev/null || true
 
 step "Check"
