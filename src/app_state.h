@@ -278,6 +278,15 @@ inline std::vector<MidiNote> g_mcOrigNotes;
 
 inline int g_ctxMidiId = 0;                               // MIDI clip of the right-click menu
 
+// CONTROLLER TAKES (recorded MIDI clips of a controller track): selection, drag and the right-click target
+inline int g_takeTrackId = -1, g_takeIdx = -1;            // the selected take (track id, index in Track::ctrlTakes); -1 = none
+inline int g_takeDragMode = 0;                            // 1 move (the notes and CC points inside travel with it), 2 resize the right edge
+inline double g_takeAnchorT = 0.0;                        // timeline position under the mouse when the drag started
+inline Track::CtrlTake g_takeOrig;                        // the take as it was when the drag started
+inline std::vector<Track::CtrlEvent> g_takeBaseEv, g_takeHeldEv;                       // events outside / inside the dragged take
+inline std::map<std::string, std::vector<AutoPoint>> g_takeBaseLane, g_takeHeldLane;   // lane points outside / inside (only lanes with points inside)
+inline int g_takeCtxTrack = -1, g_takeCtxIdx = -1;        // the take of the right-click menu
+
 inline std::set<int> g_selClips;                         // ids of all selected clips (g_selTrack/g_selClip = primary one)
 
 inline ImVec2 g_clipMarqueeStart;
@@ -732,10 +741,11 @@ inline bool g_helpOn = true;                 // show / hide the help panel (View
 inline std::string g_helpNext, g_helpShown;  // text of the hovered item (this frame / last frame)
 
 inline const char* kLead = R"csd(; Automate input1 to change the pitch
-; the + menu lists input1 as an automation lane (0..1 by default)
-kNote cawget "input1"
+; automation lanes run 0..1 by default (R button to change): scale them here
+kIn cawget "input1"
+kFrq = kIn * 200 + 600
 aEnv linen 1, 0.02, p3, 0.1
-aOut oscili 0.2 * aEnv, cpsmidinn(kNote)
+aOut oscili 0.2 * aEnv, kFrq
 out aOut, aOut)csd";
 
 inline constexpr float kFolderHdrH = 24.f;

@@ -130,7 +130,8 @@ inline void read(Port& p, float* lr, size_t frames, size_t lag = 256) {
     Bus& b = *p.b;
     const std::uint64_t safe = b.safe();
     const std::uint64_t want = safe > lag + frames ? safe - lag - frames : 0;
-    if (p.pos + Bus::CAP / 4 < want || p.pos > want + 4 * lag + frames) p.pos = want;
+    if (p.pos + Bus::CAP / 4 < want) p.pos = want;         // far behind (paused reader): jump forward
+    else if (p.pos > safe) p.pos = safe;                    // writer stopped: wait at its head, never replay old audio
     for (size_t i = 0; i < frames; ++i) {
         const std::uint64_t at = p.pos + i;
         if (at >= safe) break;   // not complete yet: silence
@@ -138,7 +139,7 @@ inline void read(Port& p, float* lr, size_t frames, size_t lag = 256) {
         lr[i * 2] = b.buf[slot];
         lr[i * 2 + 1] = b.buf[slot + 1];
     }
-    p.pos += frames;
+    p.pos = std::min<std::uint64_t>(p.pos + frames, safe);   // an underrun does not run ahead of the writer
 }
 // Zero the ring lap that is CAP/2 behind the head, so a writer always adds into silence on the next
 // lap. Every writer calls it after writing; it only clears what nobody cleared yet (an atomic mark).

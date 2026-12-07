@@ -367,6 +367,10 @@ int importMidiFile(const std::string& path, double at);
 bool exportControllerTrack(const Track& t, const std::string& path);
 void controllerLaneMenu(Track& t);
 void drawControllerLane(const Track& t, ImDrawList* dl, float x0, float x1, float y0, float y1, double scrollX, double pps, uint32_t rgb);
+std::vector<std::string> controllerParamLanes(const Track& t);   // the CC / bend / aftertouch lanes of a controller track, in order
+int controllerParamNo(const Track& t, const std::string& lane);   // 1-based slot of a CC lane for a VST target set to Parameters (P1..P8); 0 = none. An engine target reads the lane by its own name instead (cawr).
+std::string controllerHubLaneName(const std::string& trackName, const std::string& lane);   // the hub channel an engine target reads a controller lane from: "<lane>_<ControllerTrackName>"
+void drawControllerSendWindows();   // the SND window of every controller track (where its notes and CC lanes go)
 void drawVirtualController();
 void openVirtualController();
 void toggleVirtualController();
@@ -450,6 +454,8 @@ bool dbIntBox(const char* id, int& db, int minDb, int maxDb, float width, const 
 void midiPitchSlider(const char* id, int& pitchLow);
 void drawMultiMidiEditor();
 void drawMidiEditor();
+void drawTakeEditor();      // piano roll + CC lane editor of a controller take
+int takeCreate(Track& t, double start, double dur);   // a new empty take on a controller track (returns its index)
 void openSoundEditor(int clipId, int view);   // the sound editor window of a sample clip (view 0 waveshape, 1 spectrogram)
 void drawSoundEditors();
 bool soundEditorFocused(); // a sound editor window has the keyboard focus: the project undo/redo (Ctrl+Z / Ctrl+Y) stays out of its way

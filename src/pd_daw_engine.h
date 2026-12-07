@@ -46,6 +46,7 @@ public:
         bool silenceNoticeSent=false;
         bool notes[128]{};
         bool active=false;   // between start() and stop(): the patch is sounding
+        bool hubSynced=false;   // the current hub values were delivered to this instance (a clip that starts later still needs them)
         // CAW AUDIO BUSES: one port per cawbrecv / cawbsend line of the patch (created on first tick)
         std::vector<std::pair<pd_control_syntax::BusLink,std::shared_ptr<cawbus::Port>>> busPorts;
         std::vector<float> busIn, busLr, cableOut;   // 64 * kInputChannels inputs, 64 * 2 stereo scratch, 64 * 16 cable sends
@@ -472,11 +473,16 @@ private:
                 // clip instance. A patch without [r $0-cawr-<name>] ignores them.
                 if(hub_) {
                     std::map<std::string,double> hubValues;
-                    if(hub_->take(hubSeen_,hubValues)) {
-                        std::string why;
-                        for(auto& clip:sink.clips)if(clip.pd)
-                            for(const auto& entry:hubValues)
-                                clip.pd->numberLocal("cawr-"+entry.first,static_cast<float>(entry.second),why);
+                    const bool hubChanged=hub_->take(hubSeen_,hubValues);
+                    if(hubChanged)hubAll_=hubValues;
+                    std::string why;
+                    for(auto& clip:sink.clips)if(clip.pd) {
+                        if(!clip.hubSynced) {   // new instance: everything that was sent before it existed (a controller lane that does not move would never arrive otherwise)
+                            for(const auto& entry:hubAll_)clip.pd->numberLocal("cawr-"+entry.first,static_cast<float>(entry.second),why);
+                            clip.hubSynced=true;
+                        } else if(hubChanged) {
+                            for(const auto& entry:hubValues)clip.pd->numberLocal("cawr-"+entry.first,static_cast<float>(entry.second),why);
+                        }
                     }
                 }
                 for(unsigned i=0;i<count*static_cast<unsigned>(renderCh);++i)
@@ -529,7 +535,7 @@ private:
     std::atomic<std::uint64_t> planGeneration_{0};
     std::atomic<std::int64_t> position_{-1};
     mutable std::mutex mutex_;Command command_;std::string status_="PD off.";
-    CawHub* hub_=nullptr;std::uint64_t hubSeen_=0;
+    CawHub* hub_=nullptr;std::uint64_t hubSeen_=0;std::map<std::string,double> hubAll_;
     ctrlbus::Reader ctrlIn_;   // worker thread only
     std::vector<pd_timeline::Event> pendingPlan_;
     std::string planError_;

@@ -608,16 +608,6 @@ void drawSpectro(SoundEd& e, ImDrawList* dl, ImVec2 a, ImVec2 b, float width) {
 
 // ------------------------------------------------------------------ spectrogram settings ('+' dropdowns)
 struct SedItem { const char* label; int value; };
-static void sedPlusCombo(const char* id, const char* curLabel, const SedItem* items, int n, int& value) {
-    char btn[128]; std::snprintf(btn, sizeof btn, "+  %s##%s", curLabel, id);
-    if (ImGui::SmallButton(btn)) ImGui::OpenPopup(id);
-    if (ImGui::IsItemHovered()) ImGui::SetItemTooltip("%s", curLabel);
-    if (ImGui::BeginPopup(id)) {
-        for (int i = 0; i < n; ++i)
-            if (ImGui::MenuItem(items[i].label, nullptr, value == items[i].value)) value = items[i].value;
-        ImGui::EndPopup();
-    }
-}
 // The spectrogram settings POPUP (opened from the toolbar button; never crams the toolbar rows).
 // Layout follows Audacity's Preferences > Spectrograms: Scale group, Colors group, Algorithm group.
 void drawSpecSettings(SoundEd& e) {

@@ -8,6 +8,7 @@
 //
 // The engines poll their own queue (one reader each), so no engine ever waits for another.
 #include <array>
+#include <chrono>
 #include <atomic>
 #include <cstdint>
 #include <mutex>
@@ -46,17 +47,31 @@ inline void (*&toMidiOut())(int, int, int) { static void (*f)(int, int, int) = n
 //   Device (MIDI in) -> VST tracks, the engines, recording        (no MIDI thru: avoids hardware loops)
 //   Engine (Csound / PD / SC MIDI out) -> VST tracks, MIDI out     (never back into the engines)
 enum class Src { Track, Virtual, Device, Engine };
-inline std::atomic<bool>& recordTaps() { static std::atomic<bool> on{false}; return on; }
+// Last time (steady clock, ms) a message came IN from the MIDI device or the virtual controller:
+// the controller track's input LED lights while this is recent.
+inline std::atomic<long long>& lastInputMs() { static std::atomic<long long> v{0}; return v; }
+inline long long nowMs() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+inline bool inputActive(long long windowMs = 150) { return nowMs() - lastInputMs().load(std::memory_order_relaxed) < windowMs; }
 inline void send(int status, int d1, int d2, Src src) {
     if (status < 0x80 || status > 0xEF) return;
     d1 &= 127; d2 &= 127;
     patchact::hit(patchact::midiSlot());   // Map score > Live
+    if (src == Src::Device || src == Src::Virtual) lastInputMs().store(nowMs(), std::memory_order_relaxed);
     if (toVst()) toVst()(status, d1, d2);
     if (src != Src::Device && toMidiOut()) toMidiOut()(status, d1, d2);
     if (src != Src::Engine) { Msg m; m.status = status; m.d1 = d1; m.d2 = d2; m.src = (int)src; ring().push(m); }
 }
+// Engines only (their queues): no VST tracks, no MIDI out. A controller track with sends uses it for its engine targets
+// (the VST targets are fed one by one through engine_midi.h).
+inline void sendEngines(int status, int d1, int d2, Src src) {
+    if (status < 0x80 || status > 0xEF) return;
+    patchact::hit(patchact::midiSlot());
+    Msg m; m.status = status; m.d1 = d1 & 127; m.d2 = d2 & 127; m.src = (int)src; ring().push(m);
+}
 // ASCII key from the virtual controller (or a controller track playing one back).
 inline void key(int code, bool down, Src src) {
-    patchact::hit(patchact::keySlot()); Msg m; m.key = true; m.down = down; m.d1 = code; m.src = (int)src; ring().push(m); }
+    patchact::hit(patchact::keySlot());
+    if (src == Src::Device || src == Src::Virtual) lastInputMs().store(nowMs(), std::memory_order_relaxed);
+    Msg m; m.key = true; m.down = down; m.d1 = code; m.src = (int)src; ring().push(m); }
 
 }  // namespace ctrlbus

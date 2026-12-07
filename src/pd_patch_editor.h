@@ -125,29 +125,6 @@ inline bool applyReadable(const std::string& source,const std::string& draft,std
 // A non-destructive index into the original text, not a parser or a patch
 // serializer. Source line numbers are not PD object/connection indices.
 struct SourceItem { std::size_t line; std::string kind, content; };
-inline std::vector<SourceItem> sourceItems(const std::string& text, std::size_t limit, bool& truncated) {
-    std::vector<SourceItem> items;
-    std::istringstream input(text);
-    std::string line;
-    std::size_t lineNo = 0;
-    truncated = false;
-    while (std::getline(input, line)) {
-        ++lineNo;
-        std::istringstream tokens(line);
-        std::string marker, kind, x, y;
-        if (!(tokens >> marker >> kind >> x >> y) || marker != "#X") continue;
-        if (kind != "obj" && kind != "msg" && kind != "text" && kind != "floatatom" &&
-            kind != "symbolatom" && kind != "listbox" && kind != "restore") continue;
-        std::string content;
-        std::getline(tokens, content);
-        auto start = content.find_first_not_of(" \t");
-        if (start != std::string::npos) content.erase(0, start);
-        else content.clear();
-        if (items.size() == limit) { truncated = true; break; }
-        items.push_back({lineNo, kind, content});
-    }
-    return items;
-}
 inline bool read(const std::filesystem::path& path, std::string& text, std::string& error) {
     std::error_code ec;
     if (path.extension() != ".pd" || !std::filesystem::is_regular_file(path, ec) || ec) {

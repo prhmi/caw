@@ -70,18 +70,6 @@ inline bool combo(const char* label, int* current, const char* items) {
     }
     return changed;
 }
-inline bool arrowButton(const char* id, ImGuiDir dir) {
-    const float size = ImGui::GetFrameHeight();
-    const bool pressed = ImGui::InvisibleButton(id, ImVec2(size, size));
-    const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
-    const ImU32 bg = ImGui::GetColorU32(ImGui::IsItemActive() ? ImGuiCol_ButtonActive :
-                                       ImGui::IsItemHovered() ? ImGuiCol_ButtonHovered : ImGuiCol_Button);
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddRectFilled(a, b, bg, ImGui::GetStyle().FrameRounding);
-    (void)dir;
-    disclosure(dl, ImVec2((a.x+b.x)*.5f, (a.y+b.y)*.5f), size*.16f, ImGui::GetColorU32(ImGuiCol_Text), false);
-    return pressed;
-}
 inline bool treeNode(const char* label) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 p = ImGui::GetCursorScreenPos();

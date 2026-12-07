@@ -1,5 +1,6 @@
 #pragma once
 #include "model.h"
+#include "controller_track.h"
 #include "pd_control_syntax.h"
 #include "pd_patch_editor.h"
 #include <algorithm>
@@ -91,6 +92,21 @@ inline bool makePlan(const Project& p, const std::string& projectPath,
                         const double end=std::min(c.start+c.dur,std::min(mc.start+mc.dur,mc.start+n.start+n.dur));
                         if(end>start)ev.notes.push_back({start,end,std::max(0,std::min(127,n.pitch)),std::max(1,std::min(127,n.velocity))});
                     }
+                // "snd" NOTE routes of a controller track (kind 8) targeting THIS clip - the exact
+                // mechanism a MIDI clip assigned to this same clip already uses, read straight from
+                // the controller's own ctrlEvents (already absolute timeline seconds).
+                for(const auto& ct:p.tracks) {
+                    if(ct.kind!=8 || ct.ctrlRoutes.empty() || ct.muted || (anySolo && !ct.solo)) continue;
+                    for(const auto& nt:ctrl::noteTargets(p,ct)) {
+                        if(nt.targetKind!=6 || nt.targetClipId!=c.id) continue;
+                        for(const auto& e:ct.ctrlEvents) {
+                            if(e.type!=0x90 || !std::isfinite(e.t) || !std::isfinite(e.dur) || e.t<0 || e.dur<=0) continue;
+                            const double start=std::max(c.start,e.t);
+                            const double end=std::min(c.start+c.dur,e.t+e.dur);
+                            if(end>start)ev.notes.push_back({start,end,std::max(0,std::min(127,e.a)),std::max(1,std::min(127,e.b))});
+                        }
+                    }
+                }
                 events.push_back(std::move(ev));
                 if(!events.back().muted)audiblePd=true;
             } else if(trackAudible && (t.kind==0 || t.kind==5)) otherAudio=true;
@@ -147,16 +163,5 @@ inline bool patchChanged(const Event& playing,const Event& next) {
 inline const Event* at(const std::vector<Event>& events,double time) {
     for(const auto& e:events)if(time>=e.start && time<e.end)return &e;
     return nullptr;
-}
-// Clamp a UI-frame advance to the first boundary. Otherwise a short clip
-// can be skipped entirely when a frame takes longer than the clip.
-inline double firstBoundary(const std::vector<Event>& events, double from, double to) {
-    if (to <= from) return to;
-    double result = to;
-    for (const auto& e : events) {
-        if (e.start > from && e.start < result) result = e.start;
-        if (e.end > from && e.end < result) result = e.end;
-    }
-    return result;
 }
 }

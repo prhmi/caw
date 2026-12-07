@@ -319,6 +319,23 @@ struct Track {
     // "caw:<Track>:P<N>" move P1..P8 of a VST track. Notes and keys are ctrlEvents.
     struct CtrlEvent { double t = 0.0; int type = 0x90; int ch = 0; int a = 60; int b = 100; double dur = 0.25; };   // type 0x90 note, 0xC0 program, 0x100 key (a = code, dur = held)
     std::vector<CtrlEvent> ctrlEvents;
+    // A recorded take: one MIDI clip on the controller track (its notes are the ctrlEvents inside it,
+    // its CC / bend / aftertouch are the track's automation lanes in the same time range).
+    struct CtrlTake { double start = 0.0; double dur = 1.0; std::string name; bool editorOpen = false; /* UI only, not saved */ };
+    std::vector<CtrlTake> ctrlTakes;
+    // SENDS of a controller track (the SND window): where its notes and CC lanes go. Empty = the old behaviour (everything goes to
+    // every VST track and every engine). A route names a TRACK (mode 0) or a CLIP (mode 1, its track is the target), like the VSTe inputs.
+    // kind separates the two kinds of data, each with its OWN destination list in the SND window:
+    //   kind 0, notes  -> VST track: straight into the plugin; Csound / Pure Data / sample track: the
+    //            EXACT mechanism a MIDI clip assigned to that clip already uses there (a direct score
+    //            event / plan note / note voice - not a live MIDI message); SuperCollider has no such
+    //            per-clip mechanism, so it still receives these live (~cawmidiin).
+    //   kind 1, CC lane -> engine track: a parameter p1, p2 ... (the CAW hub value "<name>_p<N>");
+    //            VST track: ccAs 0 = MIDI CC, 1 = its parameters P1..P8
+    struct CtrlRoute { bool on = true; int mode = 0; int kind = 0; std::string name; int ccAs = 0; };
+    std::vector<CtrlRoute> ctrlRoutes;
+    std::map<std::string, int> ctrlParamOf;          // CC lane -> parameter number ("cc1 -> p4"); a lane that is not listed = its place in the lane order, 0 = not sent
+    bool ctrlSndOpen = false;                        // UI only: the SND window
     int ctrlChannel = 0;                             // MIDI channel 0..15 of the track's notes / lanes (imported tracks keep their own per event)
     bool ctrlRecord = false;
     int scoreYSize = 100;                            // score: height of this track's lane in percent (50 .. 400), like an automation's Y size                         // armed: MIDI in + virtual controller are recorded while the transport plays

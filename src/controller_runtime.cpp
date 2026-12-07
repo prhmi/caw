@@ -32,7 +32,7 @@ namespace {
 double g_lastT = -1.0;
 bool g_wasRun = false;
 std::map<std::pair<int, std::string>, int> g_laneSent;   // (track, lane) -> last sent 0..16383 value
-struct Hanging { int ch, pitch; double end; };
+struct Hanging { int ch, pitch; double end; int trackId; };
 std::vector<Hanging> g_hanging;
 
 int laneSendValue(int type, double v) {   // lane value 0..1 -> MIDI data
@@ -44,12 +44,108 @@ void sendLane(int type, int ch, int num, int value) {
     else if (type == 0xD0) ctrlbus::send(0xD0 | ch, value, 0, ctrlbus::Src::Track);
     else ctrlbus::send(0xE0 | ch, value & 127, value >> 7, ctrlbus::Src::Track);
 }
+void routedMidi(const Track& ct, int status, int d1, int d2);
+void hangingOff(const Hanging& h) {   // the note-off goes where the note went
+    for (const Track& t : g_proj.tracks) if (t.id == h.trackId && t.kind == 8) { routedMidi(t, 0x80 | h.ch, h.pitch, 0); return; }
+    ctrlbus::send(0x80 | h.ch, h.pitch, 0, ctrlbus::Src::Track);
+}
 void allOff() {
-    for (const Hanging& h : g_hanging) ctrlbus::send(0x80 | h.ch, h.pitch, 0, ctrlbus::Src::Track);
+    for (const Hanging& h : g_hanging) hangingOff(h);
     g_hanging.clear();
 }
 
 bool trackAudible(const Track& t, bool anySolo) { return !t.muted && (!anySolo || t.solo); }
+
+// ---- SENDS of a controller track (the SND window). No routes = the old behaviour (everything everywhere).
+struct Dest { const Track* track; const Track::CtrlRoute* route; };
+bool isVstKind(int k) { return k == 3 || k == 4; }
+bool isEngineKind(int k) { return k == 0 || k == 5 || k == 6 || k == 7; }
+// kind: 0 = NOTE-kind routes (resolveDests for routedMidi), 1 = CC-kind routes (routedLane).
+void resolveDests(const Track& ct, std::vector<Dest>& out, int kind) {
+    out.clear();
+    for (const Track::CtrlRoute& r : ct.ctrlRoutes) {
+        if (!r.on || r.kind != kind || r.name.empty()) continue;
+        for (const Track& tr : g_proj.tracks) {
+            if (tr.id == ct.id || !(isVstKind(tr.kind) || isEngineKind(tr.kind))) continue;
+            bool hit = false;
+            if (r.mode == 0) hit = tr.name == r.name;
+            else for (const Clip& c : tr.clips) if (c.name == r.name) { hit = true; break; }
+            if (!hit) continue;
+            bool dup = false;
+            for (const Dest& d : out) if (d.track->id == tr.id && d.route->ccAs == r.ccAs) dup = true;
+            if (!dup) out.push_back({&tr, &r});
+        }
+    }
+}
+// notes, programs and every other MIDI message of the track. NOTE ON / OFF (0x90 / 0x80) to a VST,
+// Csound, Pure Data or sample destination is NOT sent live here once any NOTE route exists for this
+// track - those four already receive the SAME notes through the exact mechanism their own "MIDI
+// clip" uses (buildVstSoloNotes / timelineEvents / pd_timeline::makePlan / the sample note voices;
+// see controller_track.h's ctrl::noteTargets), read directly from ct.ctrlEvents, not from this live
+// per-event call. SuperCollider has no such per-clip mechanism, so its notes stay live. Every other
+// message (program change, etc.) is unaffected and always sent live, exactly as before.
+void routedMidi(const Track& ct, int status, int d1, int d2) {
+    bool hasNoteRoute = false;
+    for (const Track::CtrlRoute& r : ct.ctrlRoutes) if (r.on && r.kind == 0 && !r.name.empty()) { hasNoteRoute = true; break; }
+    if (!hasNoteRoute) { ctrlbus::send(status, d1, d2, ctrlbus::Src::Track); return; }   // no NOTE destinations set: the old behaviour (everything everywhere) for this kind
+    const int ty = status & 0xF0;
+    const bool isNote = ty == 0x90 || ty == 0x80;
+    std::vector<Dest> dests; resolveDests(ct, dests, /*kind=*/0);
+    bool enginesDone = false;
+    bool anyPdTarget = false;
+    for (const Dest& d : dests) if (d.track->kind == 6) anyPdTarget = true;
+    std::set<int> vstDone;
+    for (const Dest& d : dests) {
+        if (isVstKind(d.track->kind)) {
+            if (isNote) continue;   // delivered by buildVstSoloNotes() instead, exactly like a MIDI clip
+            if (!vstDone.insert(d.track->id).second) continue;
+            if (cawmidi::engineOn().load(std::memory_order_acquire) && cawmidi::sink().midi) cawmidi::sink().midi(d.track->id, status, d1 & 0x7F, d2 & 0x7F);
+        } else if (!enginesDone) {   // the engines read one shared MIDI queue
+            // Csound / Pure Data / sample: delivered structurally instead (see the comment above).
+            // SuperCollider has no such mechanism and stays live - EXCEPT when this same route list
+            // also targets Pure Data: PD's live note path broadcasts to every open patch (not just
+            // the intended target), so sending live here would double-trigger that PD clip. In that
+            // one combination SuperCollider misses this note rather than risk the double-trigger.
+            if (isNote && (d.track->kind != 5 || anyPdTarget)) continue;
+            ctrlbus::sendEngines((status & 0xF0) | (ct.ctrlChannel & 15), d1, d2, ctrlbus::Src::Track);
+            enginesDone = true;
+        }
+    }
+}
+// a CC / bend / aftertouch lane value: v01 = 0..1, data = the MIDI data (0..127 or 0..16383)
+void routedLane(const Track& ct, const std::string& lane, int type, int ch, int num, int data, double v01);
+void sendLane(int type, int ch, int num, int value);
+void routedLane(const Track& ct, const std::string& lane, int type, int ch, int num, int data, double v01) {
+    bool hasCcRoute = false;
+    for (const Track::CtrlRoute& r : ct.ctrlRoutes) if (r.on && r.kind == 1 && !r.name.empty()) { hasCcRoute = true; break; }
+    if (!hasCcRoute) { sendLane(type, ch, num, data); return; }   // no CC destinations set: the old behaviour (everything everywhere) for this kind
+    std::vector<Dest> dests; resolveDests(ct, dests, /*kind=*/1);
+    for (const Dest& d : dests) {
+        if (isVstKind(d.track->kind)) {
+            if (!cawmidi::engineOn().load(std::memory_order_acquire)) continue;
+            if (d.route->ccAs == 1) {   // parameters P1..P8 of the plugin: the lane's own position among this track's CC / bend / aftertouch lanes picks the slot
+                const int idx = controllerParamNo(ct, lane) - 1;
+                if (idx >= 0 && idx < 8 && cawmidi::sink().param) cawmidi::sink().param(d.track->id, idx, std::max(0.0, std::min(1.0, v01)));
+            } else if (cawmidi::sink().midi) {
+                if (type == 0xB0) cawmidi::sink().midi(d.track->id, 0xB0 | ch, num, data);
+                else if (type == 0xD0) cawmidi::sink().midi(d.track->id, 0xD0 | ch, data, 0);
+                else cawmidi::sink().midi(d.track->id, 0xE0 | ch, data & 127, data >> 7);
+            }
+        } else {   // an engine track: the hub channel is "<lane>_<ControllerTrackName>" - the
+                    // destination clip reads it with the plain cawr/[r $0-cawr-..]/~cawr hub read, like
+                    // any clip already reads a value another clip sent.
+            const std::string hubName = controllerHubLaneName(ct.name, lane);
+            const double hv = std::max(0.0, std::min(1.0, v01));
+            g_cawHub.send(hubName, hv);   // "<lane>_<ControllerTrack>": unique per controller track (cc1 of Controller1 and cc1 of Controller2 never collide)
+            static std::set<std::string> loggedOnce;   // diagnostic: one console line per target and lane, the first time THIS send actually fires
+            if (loggedOnce.insert(d.track->name + "/" + hubName).second)
+                logLine("[caw] \"" + ct.name + "\" sends " + lane + " to \"" + d.track->name + "\" - read it there as \"" + hubName + "\": "
+                        + (d.track->kind == 6 ? "[r $0-cawr-" + hubName + "] (Pure Data)"
+                           : d.track->kind == 5 ? "~cawr[\\" + hubName + "] (SuperCollider: a live signal inside a synth)"
+                           : "kVal cawr \"" + hubName + "\" (Csound / sample)"));
+        }
+    }
+}
 
 void playRange(double t0, double t1, bool jumped) {
     bool anySolo = false;
@@ -59,13 +155,13 @@ void playRange(double t0, double t1, bool jumped) {
         for (const Track::CtrlEvent& e : t.ctrlEvents) {
             if (e.t < t0 || e.t >= t1) continue;
             if (e.type == 0x90) {
-                ctrlbus::send(0x90 | (e.ch & 15), e.a, std::max(1, e.b), ctrlbus::Src::Track);
-                g_hanging.push_back({e.ch & 15, e.a, e.t + std::max(0.005, e.dur)});
+                routedMidi(t, 0x90 | (e.ch & 15), e.a, std::max(1, e.b));
+                g_hanging.push_back({e.ch & 15, e.a, e.t + std::max(0.005, e.dur), t.id});
             } else if (e.type == 0x100) {
                 ctrlbus::key(e.a, true, ctrlbus::Src::Track);
                 ctrlbus::key(e.a, false, ctrlbus::Src::Track);   // keys play back as a press (sensekey semantics)
             } else if (e.type >= 0x80 && e.type <= 0xE0) {
-                ctrlbus::send(e.type | (e.ch & 15), e.a, e.b, ctrlbus::Src::Track);
+                routedMidi(t, e.type | (e.ch & 15), e.a, e.b);
             }
         }
         // lanes: sample at t1, send on change (after a jump: always)
@@ -79,7 +175,7 @@ void playRange(double t0, double t1, bool jumped) {
                 int& last = g_laneSent[{t.id, name}];
                 if (!jumped && last == send + 1) continue;
                 last = send + 1;
-                sendLane(type, t.ctrlChannel, num, send);
+                routedLane(t, name, type, t.ctrlChannel, num, send, v);
             } else if (ctrl::laneIsCaw(name, vt, slot)) {
                 const int send = (int)std::lround(std::max(0.0, std::min(1.0, v)) * 10000.0);
                 int& last = g_laneSent[{t.id, name}];
@@ -92,7 +188,7 @@ void playRange(double t0, double t1, bool jumped) {
         }
     }
     for (size_t i = 0; i < g_hanging.size();) {
-        if (g_hanging[i].end <= t1) { ctrlbus::send(0x80 | g_hanging[i].ch, g_hanging[i].pitch, 0, ctrlbus::Src::Track); g_hanging[i] = g_hanging.back(); g_hanging.pop_back(); }
+        if (g_hanging[i].end <= t1) { hangingOff(g_hanging[i]); g_hanging[i] = g_hanging.back(); g_hanging.pop_back(); }
         else ++i;
     }
 }
@@ -142,9 +238,16 @@ void finishRecording() {
     if (g_recEvents.empty() && g_recLanes.empty()) return;
     historyFlush();
     int armed = 0;
+    double takeEnd = now;
+    for (const auto& e : g_recEvents) takeEnd = std::max(takeEnd, e.t + e.dur);
     for (Track& t : g_proj.tracks) {
         if (t.kind != 8 || !t.ctrlRecord) continue;
         ++armed;
+        Track::CtrlTake take;   // the recorded MIDI clip: its notes are the events, its CC the lanes in this range
+        take.start = std::min(g_recFrom, now);
+        take.dur = std::max(0.05, takeEnd - take.start);
+        take.name = "Take " + std::to_string(t.ctrlTakes.size() + 1);
+        t.ctrlTakes.push_back(take);
         t.ctrlEvents.insert(t.ctrlEvents.end(), g_recEvents.begin(), g_recEvents.end());
         std::stable_sort(t.ctrlEvents.begin(), t.ctrlEvents.end(), [](const Track::CtrlEvent& a, const Track::CtrlEvent& b) { return a.t < b.t; });
         for (auto& [name, pts] : g_recLanes) {
@@ -164,6 +267,44 @@ void finishRecording() {
 }
 
 }  // namespace
+
+// The lanes that can be a parameter, in a fixed order: CC lanes by number, then pitch bend, then aftertouch.
+std::vector<std::string> controllerParamLanes(const Track& t) {
+    struct L { int order, num; std::string name; };
+    std::vector<L> v;
+    for (const auto& kv : t.automation) {
+        int type = 0, num = 0;
+        if (!ctrl::laneIsMidi(kv.first, type, num)) continue;
+        v.push_back({type == 0xB0 ? 0 : (type == 0xE0 ? 1 : 2), num, kv.first});
+    }
+    std::sort(v.begin(), v.end(), [](const L& a, const L& b) { return a.order != b.order ? a.order < b.order : a.num < b.num; });
+    std::vector<std::string> out;
+    for (const L& l : v) out.push_back(l.name);
+    return out;
+}
+
+// The parameter slot of a CC lane for a VST target set to Parameters (1 = P1): an old project's
+// saved override (t.ctrlParamOf, from a removed "parameter numbers" panel) still wins if present,
+// else the lane's own place in controllerParamLanes' order. An engine target no longer uses this at
+// all - it reads the lane by its own name directly (see routedLane).
+int controllerParamNo(const Track& t, const std::string& lane) {
+    const auto it = t.ctrlParamOf.find(lane);
+    if (it != t.ctrlParamOf.end() && it->second > 0) return std::min(64, std::max(0, it->second));
+    const std::vector<std::string> order = controllerParamLanes(t);
+    for (size_t k = 0; k < order.size(); ++k) if (order[k] == lane) return (int)k + 1;
+    return 0;
+}
+
+// The CAW hub channel a controller track's lane is read back from an engine clip with (cawr /
+// [r $0-cawr-..] / ~cawr): "<lane>_<ControllerTrackName>", so two controller tracks both using
+// "cc1" never collide on the same hub value - each track's own name tells them apart, the same way
+// a track name already disambiguates everything else in CAW. Sanitized like any other CAW-generated
+// channel/object name (letters, digits, - and _ only; everything else becomes _).
+std::string controllerHubLaneName(const std::string& trackName, const std::string& lane) {
+    std::string n;
+    for (char c : trackName) n += (std::isalnum((unsigned char)c) || c == '-' || c == '_') ? c : '_';
+    return lane + "_" + n;
+}
 
 // ---------------------------------------------------------------- public: once per UI frame
 void controllerTick() {
@@ -229,6 +370,12 @@ int importMidiFile(const std::string& path, double at) {
         }
         int best = 0, bestN = -1; for (auto& kv : chCount) if (kv.second > bestN) { best = kv.first; bestN = kv.second; }
         t.ctrlChannel = best;
+        {   // the imported data is one take: move it, open it and edit it like a recorded one
+            double a = 1e300, b = 0.0;
+            for (const Track::CtrlEvent& e : t.ctrlEvents) { a = std::min(a, e.t); b = std::max(b, e.t + e.dur); }
+            for (const auto& kv : t.automation) if (!kv.second.empty()) { a = std::min(a, kv.second.front().t); b = std::max(b, kv.second.back().t); }
+            if (a < 1e299) { Track::CtrlTake take; take.start = a; take.dur = std::max(0.05, b - a + 0.01); take.name = mt.name.empty() ? "Imported" : mt.name; t.ctrlTakes.push_back(take); }
+        }
         for (auto& [name, pts] : t.automation) {
             t.automationHeights[name] = kAutomationLaneH;
             // a stepped controller: hold each value until the next one (two dots per change)
@@ -330,14 +477,50 @@ double controllerLaneValue(const Track& t, const std::string& lane) {
 void drawControllerLane(const Track& t, ImDrawList* dl, float x0, float x1, float y0, float y1,
                         double scrollX, double pps, uint32_t rgb) {
     auto tx = [&](double tt) { return x0 + (float)((tt - scrollX) * pps); };
-    if (t.ctrlEvents.empty()) return;
+    const bool live = t.ctrlRecord && g_timelineRun;   // recording now: show the take as it grows
+    const ImU32 clipFill = IM_COL32((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255, 40);
+    const ImU32 clipEdge = IM_COL32((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255, 160);
+    for (size_t ki = 0; ki < t.ctrlTakes.size(); ++ki) {   // recorded takes = MIDI clips of this track (click, drag, double-click: see the timeline)
+        const Track::CtrlTake& k = t.ctrlTakes[ki];
+        const float cx0 = tx(k.start), cx1 = tx(k.start + k.dur);
+        if (cx1 < x0 || cx0 > x1) continue;
+        const bool picked = g_takeTrackId == t.id && g_takeIdx == (int)ki;
+        dl->AddRectFilled(ImVec2(cx0, y0), ImVec2(cx1, y1), picked ? IM_COL32((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255, 80) : clipFill, 3.f);
+        dl->AddRect(ImVec2(cx0, y0), ImVec2(cx1, y1), picked ? IM_COL32(255, 255, 255, 235) : clipEdge, 3.f, 0, picked ? 2.f : 1.f);
+        if (picked) dl->AddRectFilled(ImVec2(std::max(cx0, cx1 - 5.f), y0 + 2.f), ImVec2(cx1 - 1.f, y1 - 2.f), IM_COL32(255, 255, 255, 120), 2.f);   // resize grip
+        dl->AddText(ImVec2(cx0 + 3.f, y0 + 1.f), IM_COL32(230, 230, 230, 200), k.name.c_str());
+    }
+    std::vector<Track::CtrlEvent> pending;   // the take being recorded: finished notes + held notes up to the playhead
+    if (live) {
+        pending = g_recEvents;
+        for (const auto& kv : g_recOpen) { Track::CtrlEvent e; e.t = kv.second.t; e.ch = kv.first.first; e.a = kv.first.second; e.b = kv.second.vel; e.dur = std::max(0.01, g_play - kv.second.t); pending.push_back(e); }
+        for (const auto& kv : g_keyOpen) { Track::CtrlEvent e; e.t = kv.second; e.type = 0x100; e.a = kv.first; e.dur = std::max(0.01, g_play - kv.second); pending.push_back(e); }
+        const float rx0 = tx(std::min(g_recFrom, g_play)), rx1 = tx(g_play);
+        dl->AddRectFilled(ImVec2(rx0, y0), ImVec2(std::max(rx0 + 2.f, rx1), y1), IM_COL32(200, 40, 40, 45), 3.f);
+        dl->AddRect(ImVec2(rx0, y0), ImVec2(std::max(rx0 + 2.f, rx1), y1), IM_COL32(230, 60, 60, 200), 3.f);
+        // live CC / bend / aftertouch: one line per lane over the whole lane height
+        int li = 0;
+        for (const auto& [name, pts] : g_recLanes) {
+            if (pts.size() < 1) continue;
+            std::vector<ImVec2> poly;
+            for (const AutoPoint& pt : pts) poly.push_back(ImVec2(tx(pt.t), y1 - 2.f - (float)pt.v * (y1 - y0 - 4.f)));
+            poly.push_back(ImVec2(tx(g_play), poly.back().y));
+            const ImU32 c = IM_COL32(255, 200 - (li * 40) % 160, 80 + (li * 70) % 170, 220);
+            dl->AddPolyline(poly.data(), (int)poly.size(), c, 0, 1.5f);
+            dl->AddText(ImVec2(poly.back().x + 3.f, poly.back().y - 7.f), c, name.c_str());
+            ++li;
+        }
+    }
+    if (t.ctrlEvents.empty() && pending.empty()) return;
+    std::vector<Track::CtrlEvent> all = t.ctrlEvents;
+    all.insert(all.end(), pending.begin(), pending.end());
     const float h = std::max(4.f, y1 - y0 - 4.f);
     int lo = 127, hi = 0;
-    for (const Track::CtrlEvent& e : t.ctrlEvents) if (e.type == 0x90) { lo = std::min(lo, e.a); hi = std::max(hi, e.a); }
+    for (const Track::CtrlEvent& e : all) if (e.type == 0x90) { lo = std::min(lo, e.a); hi = std::max(hi, e.a); }
     if (lo > hi) { lo = 48; hi = 72; }
     const int span = std::max(12, hi - lo + 1);
     const ImU32 note = IM_COL32((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255, 230);
-    for (const Track::CtrlEvent& e : t.ctrlEvents) {
+    for (const Track::CtrlEvent& e : all) {
         const float ex0 = tx(e.t), ex1 = tx(e.t + std::max(0.01, e.dur));
         if (ex1 < x0 || ex0 > x1 + 4000.f) continue;
         if (e.type == 0x90) {
@@ -622,4 +805,176 @@ void saveMidiSettings() {
     if (home.empty()) return;
     std::ofstream out(std::filesystem::u8path(home) / ".caw_midi", std::ios::trunc);
     if (out) out << mididev::st().inName << '\n' << mididev::st().outName << '\n';
+}
+
+static bool isVstKindUi(int k) { return k == 3 || k == 4; }
+static bool isEngineKindUi(int k) { return k == 0 || k == 5 || k == 6 || k == 7; }
+// The track a CtrlRoute resolves to right now (mode 0 = the named track; mode 1 = whichever track
+// holds the named clip), or nullptr if nothing matches. Self (the controller track) is excluded.
+Track* resolveRouteTargetTrack(const Track& self, const Track::CtrlRoute& r) {
+    if (r.name.empty()) return nullptr;
+    for (Track& o : g_proj.tracks) {
+        if (o.id == self.id) continue;
+        bool hit = r.mode == 0 && o.name == r.name;
+        if (r.mode == 1) for (const Clip& c : o.clips) if (c.name == r.name) { hit = true; break; }
+        if (hit) return &o;
+    }
+    return nullptr;
+}
+
+// ---------------------------------------------------------------- the SND window: where a controller track sends
+// Laid out like the audio inputs of a VSTe: one row per send (on / remove / number / track or clip / name), a + for the next one.
+// NOTES and CC / AUTOMATION are two SEPARATE destination lists (Track::CtrlRoute::kind 0 / 1) - a
+// clip can receive this track's notes without also getting its CC lanes, and the other way round.
+// No sends at all (in a kind) = the old behaviour for that kind (everything everywhere).
+void drawControllerSendWindows() {
+    for (Track& t : g_proj.tracks) {
+        if (t.kind != 8 || !t.ctrlSndOpen) continue;
+        ImGui::SetNextWindowSize(ImVec2(S(680), S(560)), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowPos(ImVec2(S(300), S(120)), ImGuiCond_FirstUseEver);
+        const std::string title = "Sends - " + t.name + "###ctl_snd_" + std::to_string(t.id);
+        bool open = true;
+        if (ImGui::Begin(title.c_str(), &open, ImGuiWindowFlags_NoCollapse)) {
+            // One section per kind: the same row layout, filtered to r.kind == kind, with its own
+            // Add button (a new route is created with that kind) and its own count.
+            auto drawSection = [&](int kind, const char* label, const char* addHint) {
+                ImGui::TextColored(ImVec4(1.f, .66f, .20f, 1.f), "%s", label);
+                int remove = -1;
+                int shown = 0;
+                for (size_t i = 0; i < t.ctrlRoutes.size(); ++i) {
+                    Track::CtrlRoute& r = t.ctrlRoutes[i];
+                    if (r.kind != kind) continue;
+                    ImGui::PushID((int)i);
+                    ImGui::Checkbox("##snd_on", &r.on);
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Turn this send on / off (works while playing).");
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("-##snd_remove")) remove = (int)i;
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Remove this send (the row disappears).");
+                    ImGui::SameLine(); ImGui::TextDisabled("%d", ++shown);
+                    ImGui::SameLine(); ImGui::SetNextItemWidth(S(90));
+                    static const char* modes[] = { "track", "clips" };
+                    int m = r.mode;
+                    if (caw_ui::combo("##snd_mode", &m, modes, 2)) r.mode = m == 1 ? 1 : 0;
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("track = every clip of the named track; clips = the track that holds the clip with that name.");
+                    ImGui::SameLine(); ImGui::SetNextItemWidth(S(190));
+                    const std::string preview = r.name.empty() ? (r.mode == 0 ? "(no track)" : "(no clip)") : r.name;
+                    if (caw_ui::beginCombo("##snd_name", preview.c_str())) {
+                        if (r.mode == 0) {
+                            for (const Track& o : g_proj.tracks) {
+                                if (o.id == t.id || !(isVstKindUi(o.kind) || isEngineKindUi(o.kind))) continue;
+                                const char* kindText = o.kind == 0 ? "Csound" : o.kind == 3 ? "VSTi" : o.kind == 4 ? "VSTe" : o.kind == 5 ? "SuperCollider" : o.kind == 7 ? "Sample" : "Pure Data";
+                                const std::string tag = o.name + "  (" + kindText + ")##snd_t" + std::to_string(o.id);
+                                if (ImGui::Selectable(tag.c_str(), o.name == r.name)) r.name = o.name;
+                            }
+                        } else {
+                            std::set<std::string> seen;
+                            for (const Track& o : g_proj.tracks) {
+                                if (o.id == t.id || !(isVstKindUi(o.kind) || isEngineKindUi(o.kind))) continue;
+                                for (const Clip& c : o.clips)
+                                    if (seen.insert(c.name).second && ImGui::Selectable((c.name + "##snd_c" + std::to_string(c.id)).c_str(), c.name == r.name)) r.name = c.name;
+                            }
+                        }
+                        ImGui::EndCombo();
+                    }
+                    // what the target is, and how this kind reaches it
+                    int targetKind = -1;
+                    for (const Track& o : g_proj.tracks) {
+                        if (o.id == t.id) continue;
+                        bool hit = r.mode == 0 && o.name == r.name;
+                        if (r.mode == 1) for (const Clip& c : o.clips) if (c.name == r.name) { hit = true; break; }
+                        if (hit) { targetKind = o.kind; break; }
+                    }
+                    ImGui::SameLine();
+                    if (kind == 1 && (targetKind == 3 || targetKind == 4)) {   // CC on a VST track: MIDI CC or the plugin's own parameters (+ opens the choice)
+                        if (ImGui::SmallButton("+##snd_ccas")) ImGui::OpenPopup("##snd_ccas_menu");
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("What the CC lanes do on this VST track: MIDI CC, or its picked parameters P1..P8.");
+                        if (ImGui::BeginPopup("##snd_ccas_menu")) {
+                            if (ImGui::MenuItem("CC  (MIDI control change)", nullptr, r.ccAs == 0)) r.ccAs = 0;
+                            if (ImGui::MenuItem("Parameters  (P1..P8 of the plugin)", nullptr, r.ccAs == 1)) r.ccAs = 1;
+                            ImGui::EndPopup();
+                        }
+                        ImGui::SameLine(); ImGui::TextDisabled("%s", r.ccAs == 1 ? "parameters P1..P8" : "MIDI CC");
+                    } else if (kind == 1 && targetKind >= 0) {
+                        ImGui::TextDisabled(targetKind == 5 ? "read: ~cawr[\\cc1_%s]" : targetKind == 6 ? "read: [r $0-cawr-cc1_%s]" : "read: cawr \"cc1_%s\"", controllerHubLaneName(t.name, "").substr(1).c_str());
+                    } else if (kind == 0 && targetKind == 5) {
+                        ImGui::TextDisabled("live (~cawmidiin - SuperCollider has no per-clip note target)");
+                    } else if (kind == 0 && targetKind >= 0) {
+                        ImGui::TextDisabled("direct, like a MIDI clip");
+                    } else if (!r.name.empty()) {
+                        ImGui::TextColored(ImVec4(1.f, .45f, .40f, 1.f), "not found");
+                    }
+                    ImGui::PopID();
+                }
+                if (remove >= 0) t.ctrlRoutes.erase(t.ctrlRoutes.begin() + remove);
+                ImGui::PushID(kind);
+                if (t.ctrlRoutes.size() < 32 && ImGui::SmallButton("+##snd_add")) {
+                    Track::CtrlRoute r; r.kind = kind; t.ctrlRoutes.push_back(r);
+                }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", addHint);
+                ImGui::SameLine(); ImGui::TextDisabled("%d / 16", shown);
+                ImGui::PopID();
+            };
+            drawSection(0, "NOTES", "Add a destination for this track's notes (and program changes): a track, or a specific clip.");
+            ImGui::Separator();
+            drawSection(1, "CC / AUTOMATION", "Add a destination for the CC / pitch bend / aftertouch lanes below: a track, or a specific clip.");
+            const std::vector<std::string> lanes = controllerParamLanes(t);
+            // The first VST destination set to Parameters (kind 1, ccAs 1): its own 8 learned slots
+            // (the VST's Learn map, same names shown in that track's own Parameters window) give the
+            // real names for the per-lane picker below, instead of a silent lane-order guess.
+            Track* vstParamTarget = nullptr;
+            int vstParamRoutes = 0;
+            for (const Track::CtrlRoute& r : t.ctrlRoutes) {
+                if (!r.on || r.kind != 1 || r.ccAs != 1 || r.name.empty()) continue;
+                Track* tgt = resolveRouteTargetTrack(t, r);
+                if (tgt && (tgt->kind == 3 || tgt->kind == 4)) { if (!vstParamTarget) vstParamTarget = tgt; ++vstParamRoutes; }
+            }
+            if (!lanes.empty()) {
+                ImGui::Separator();
+                if (vstParamTarget) {
+                    ImGui::TextColored(ImVec4(1.f, .66f, .20f, 1.f), "PARAMETER MAP");
+                    ImGui::SameLine(); ImGui::TextDisabled("-> %s", vstParamTarget->name.c_str());
+                    if (vstParamRoutes > 1 && ImGui::IsItemHovered())
+                        ImGui::SetTooltip("More than one destination is set to Parameters: the picked slot number is shared by all of them, named here from \"%s\".", vstParamTarget->name.c_str());
+                    ImGui::TextWrapped("Pick which of %s's 8 Learn-mapped parameters each CC / bend / aftertouch lane drives.", vstParamTarget->name.c_str());
+                    for (const std::string& lane : lanes) {
+                        ImGui::PushID(lane.c_str());
+                        ImGui::AlignTextToFramePadding();
+                        ImGui::TextUnformatted(lane.c_str());
+                        ImGui::SameLine(S(90)); ImGui::TextDisabled("->"); ImGui::SameLine();
+                        ImGui::SetNextItemWidth(S(220));
+                        const int current = controllerParamNo(t, lane);   // 1-based; 0 = lane-order fallback (no explicit pick yet)
+                        std::string preview = "(use lane order)";
+                        if (current >= 1 && current <= (int)vstParamTarget->vstPick.size() && vstParamTarget->vstPick[(size_t)current - 1] >= 0) {
+                            const std::string& nm = vstParamTarget->vstPickName[(size_t)current - 1];
+                            preview = "P" + std::to_string(current) + (nm.empty() ? "" : "  " + nm);
+                        } else if (current >= 1) {
+                            preview = "P" + std::to_string(current) + "  (empty slot)";
+                        }
+                        if (caw_ui::beginCombo("##snd_vstslot", preview.c_str())) {
+                            if (ImGui::Selectable("(use lane order)", current == 0)) t.ctrlParamOf[lane] = 0;
+                            for (size_t k = 0; k < vstParamTarget->vstPick.size() && k < 8; ++k) {
+                                if (vstParamTarget->vstPick[k] < 0) continue;   // an empty slot has no plugin parameter to drive
+                                const std::string& nm = k < vstParamTarget->vstPickName.size() ? vstParamTarget->vstPickName[k] : std::string();
+                                const std::string label = "P" + std::to_string(k + 1) + (nm.empty() ? "" : "  " + nm);
+                                if (ImGui::Selectable(label.c_str(), current == (int)k + 1)) t.ctrlParamOf[lane] = (int)k + 1;
+                            }
+                            ImGui::EndCombo();
+                        }
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Which learned parameter (from %s's own Parameters / Learn map) this lane's value drives.\n\"use lane order\" picks P1, P2 ... in the order the lanes were added (the old default).", vstParamTarget->name.c_str());
+                        ImGui::PopID();
+                    }
+                    ImGui::Spacing();
+                }
+                std::string names;
+                for (const std::string& l : lanes) { if (!names.empty()) names += ", "; names += l; }
+                ImGui::TextDisabled("Lanes on this track: %s", names.c_str());
+                if (ImGui::IsItemHovered()) {
+                    const std::string hubName = controllerHubLaneName(t.name, lanes[0]);
+                    ImGui::SetTooltip("An engine destination reads a lane as \"<lane>_<this track's name>\", so two controller tracks never collide:\nCsound: kVal cawr \"%s\"\nPure Data: [r $0-cawr-%s]\nSuperCollider: ~cawr[\\%s] (a live signal inside a synth; ~cawget is only for the lanes of the clip's own track).", hubName.c_str(), hubName.c_str(), hubName.c_str());
+                }
+            }
+        }
+        ImGui::End();
+        if (!open) t.ctrlSndOpen = false;
+    }
 }

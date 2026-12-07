@@ -2,6 +2,7 @@
 #include <filesystem>
 #include "csd_builder.h"
 #include "pd_channels.h"
+#include "controller_track.h"
 // g_projectPath (app_state.h): relative PD patch paths resolve for the meter lane allocation.
 // A forward declaration instead of the header: app_state.h needs the app's include context.
 extern std::string g_projectPath;
@@ -94,6 +95,27 @@ double trackVolumeAutomationAt(const Track& t, double time) {
 // kCawVol (declared at the top of the instrument). Applied on the out line itself, so it needs no
 // mixer instrument and no ordering. The meter / VSTe taps are separate lines, so they stay pre-fader.
 // Array outputs (aOut[]) are left as they are: they cannot be multiplied in place.
+// Clip fade-out: every cawbsend of a clip is scaled by kCawFade, the same 30 ms release that rides
+// kCawVol, so a stopped or finished clip fades its bus sends too (no click, no hanging send).
+std::string applyClipFadeToSends(const std::string& body) {
+    static const std::regex sendRe(R"re(^(\s*)cawbsend\b\s*(.*)$)re");
+    std::istringstream in(body);
+    std::string line, result; std::smatch m;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (!std::regex_match(line, m, sendRe)) { result += line + "\n"; continue; }
+        std::string args = m[2].str(), comment;
+        const size_t semi = args.find(';');
+        if (semi != std::string::npos) { comment = " " + args.substr(semi); args = args.substr(0, semi); }
+        std::vector<std::string> list = splitArgs(args);
+        if (list.size() < 2) { result += line + "\n"; continue; }
+        std::string rebuilt = m[1].str() + "cawbsend " + list[0];
+        for (size_t i = 1; i < list.size(); ++i) rebuilt += ", (" + list[i] + ")*kCawFade";
+        result += rebuilt + comment + "\n";
+    }
+    return result;
+}
+
 std::string applyTrackVolume(const std::string& body) {
     static const std::regex outRe(R"re(^(\s*)(outch|outs|outq|outh|outo|outx|outc|out)\b\s*(.*)$)re");
     std::istringstream in(body);
@@ -1014,6 +1036,24 @@ std::vector<TimelineEvent> timelineEvents(const Project& p, double from, bool in
             }
         }
     }
+    // Controller tracks (kind 8): a NOTE-kind "snd" route targeting a Csound clip plays through the
+    // EXACT same mechanism a MIDI clip assigned to that clip already uses above - a direct score
+    // event - instead of a live MIDI message. Csound's named instruments need an explicit massign
+    // for live MIDI, which this sidesteps entirely (a MIDI clip never needed massign either).
+    for (const Track& ct : p.tracks) {
+        if (ct.kind != 8 || ct.ctrlRoutes.empty()) continue;
+        if (ct.muted || (anySolo && !ct.solo)) continue;
+        for (const ctrl::NoteTarget& nt : ctrl::noteTargets(p, ct)) {
+            if (nt.targetKind != 0 || nt.targetClipId == 0) continue;   // only a Csound target, with a clip resolved
+            const Clip* target = findClip(nt.targetClipId);
+            if (!target || target->muted) continue;
+            for (const Track::CtrlEvent& e : ct.ctrlEvents) {
+                if (e.type != 0x90) continue;
+                add(false, target->name, e.t, e.t + std::max(0.005, e.dur),
+                    (double)std::min(127, std::max(0, e.a)), (double)std::min(127, std::max(1, e.b)));
+            }
+        }
+    }
     // in time order; at the same time the ramps go first, so a clip that starts there reads the new value
     std::stable_sort(out.begin(), out.end(), [](const TimelineEvent& a, const TimelineEvent& b) {
         if (a.start != b.start) return a.start < b.start;
@@ -1437,6 +1477,10 @@ std::string buildCsd(const Project& p, const std::string& mode, double fromTime,
             const double g = std::max(0.0, std::min((double)kMaxVolumeGain, (double)t.volume)) * trackVolumeAutomationAt(t, fromTime);
             o << "chnk \"cawvol_" << t.id << "\", 3\nchnset " << g << ", \"cawvol_" << t.id << "\"\n";
         }
+    // NOTE: controller-track notes no longer reach Csound through massign + live MIDI (named
+    // instruments need an explicit massign for that, which is fragile and was the cause of Csound
+    // "not receiving" a controller's notes) - they are injected directly as score events in
+    // timelineEvents(), the exact mechanism a MIDI clip assigned to the same clip already uses.
     for (const Track& t : p.tracks) {
         if (t.kind == 5 || t.kind == 6 || t.kind == 7) continue; // .pd path / sample engine audio is not orchestra code
         if (t.kind == 3 || t.kind == 4) o << vstOrchestra(p, t);   // then its clips are built like any other clip (CAW code translated first)
@@ -1470,7 +1514,8 @@ std::string buildCsd(const Project& p, const std::string& mode, double fromTime,
                 o << "\ninstr " << clip.name << "\n";
                 o << "iCawP6 = p6\n";
                 const bool cawVol = engine && t.kind == 0;   // live Csound track: the fader x volume lane rides every out line
-                if (cawVol) o << "kCawVol chnget \"cawvol_" << t.id << "\"\nkCawVol portk kCawVol, 0.02\n";   // every transport row fires 6 p-fields: consume the 6th, or Csound 7 warns "uses N p-fields but is given 6"
+                if (cawVol) o << "kCawVol chnget \"cawvol_" << t.id << "\"\nkCawVol portk kCawVol, 0.02\n";
+                if (cawVol) o << "kCawFade linsegr 1, 1, 1, 0.03, 0\nkCawVol = kCawVol * kCawFade\n";   // 30 ms fade-out when the clip ends or is stopped   // every transport row fires 6 p-fields: consume the 6th, or Csound 7 warns "uses N p-fields but is given 6"
                 if (spans) {
                     OrcSpan sp;
                     sp.name = clip.name;
@@ -1485,6 +1530,37 @@ std::string buildCsd(const Project& p, const std::string& mode, double fromTime,
                 // after each `out` stay outside the gates, so a VSTe input keeps receiving the
                 // clip signal in both modes.
                 std::string body = resolveCawFiles(p, pc.body);
+                if (t.kind == 0) {   // A clip driven by a MIDI clip (or "MIDI on") is started by a score note: p4 = pitch, p5 = velocity. The Csound MIDI-input
+                    // opcodes only work in a MIDI-triggered instrument, so they are turned into those p-fields here (one line becomes one line).
+                    bool driven = pc.midiEnabled;
+                    for (const MidiClip& mc : t.midiClips) if (mc.clipId == clip.id && !mc.notes.empty()) driven = true;
+                    if (driven) {
+                        static const std::regex rxNotnum(R"re(^([ \t]*)([A-Za-z_][A-Za-z0-9_]*)[ \t]+notnum[ \t]*(;.*)?$)re");
+                        static const std::regex rxVeloc(R"re(^([ \t]*)([A-Za-z_][A-Za-z0-9_]*)[ \t]+veloc(?:[ \t]+([^,;]+),[ \t]*([^;]+?))?[ \t]*(;.*)?$)re");
+                        static const std::regex rxCps(R"re(^([ \t]*)([A-Za-z_][A-Za-z0-9_]*)[ \t]+cpsmidi[ \t]*(;.*)?$)re");
+                        static const std::regex rxAmp(R"re(^([ \t]*)([A-Za-z_][A-Za-z0-9_]*)[ \t]+ampmidi[ \t]+([^,;]+?)(?:[ \t]*,[ \t]*[^;]+?)?[ \t]*(;.*)?$)re");
+                        std::istringstream in(body); std::string line, rebuilt; std::smatch m;
+                        while (std::getline(in, line)) {
+                            if (!line.empty() && line.back() == '\r') line.pop_back();
+                            if (std::regex_match(line, m, rxNotnum)) line = m[1].str() + m[2].str() + " = p4" + (m[3].matched ? " " + m[3].str() : "");
+                            else if (std::regex_match(line, m, rxVeloc)) {
+                                const std::string lo = m[3].matched ? m[3].str() : "0", hi = m[4].matched ? m[4].str() : "127";
+                                line = m[1].str() + m[2].str() + " = (" + lo + ") + (p5 / 127) * ((" + hi + ") - (" + lo + "))" + (m[5].matched ? " " + m[5].str() : "");
+                            }
+                            else if (std::regex_match(line, m, rxCps)) line = m[1].str() + m[2].str() + " = cpsmidinn(p4)" + (m[3].matched ? " " + m[3].str() : "");
+                            else if (std::regex_match(line, m, rxAmp)) line = m[1].str() + m[2].str() + " = (p5 / 127) * (" + m[3].str() + ")" + (m[4].matched ? " " + m[4].str() : "");
+                            rebuilt += line + "\n";
+                        }
+                        body = rebuilt;
+                    }
+                }
+                // NOTE: a controller track's CC / automation lanes sent to a Csound clip (SND window)
+                // no longer rewrite the clip's p-fields automatically - the clip reads the lane
+                // directly with its own name, the SAME plain hub read any clip already uses to read
+                // another clip's value: kVal cawr "cc1" (or "bend", "at", ...). No code rewriting,
+                // no number mapping: this needs nothing here, csd_builder only still needs to know
+                // the lane is a plain cawr read, which the existing cawr translation above already
+                // handles like any other hub channel.
                 if (tap) body = addVstTapChannels(body);   // the rack reads the clip taps by name (live wiring)
                 if (!vstGateIds.empty()) {
                     static const std::regex outLineRe(R"re(^(\s*)(outch|outs|outq|outh|outo|outx|outc|out)\b\s*(.*)$)re");
@@ -1503,7 +1579,7 @@ std::string buildCsd(const Project& p, const std::string& mode, double fromTime,
                     }
                     body = rebuilt;
                 }
-                if (cawVol) body = applyTrackVolume(body);
+                if (cawVol) body = applyClipFadeToSends(applyTrackVolume(body));
                 o << body << "\nendin\n\n";
             }
         }
@@ -1541,7 +1617,7 @@ std::string buildCsd(const Project& p, const std::string& mode, double fromTime,
         o << "instr CawStop\n"                                   // silence: every clip and every ramp
           << "iCawP6 = p6\n"                                     // consume the transport row's 6th field: Csound 7 warns about unused p-fields
           << "iCawK = 0\niCawLen lenarray gSCawClips\n"
-          << "while iCawK < iCawLen do\nSCawN = gSCawClips[iCawK]\niCawL strlen SCawN\nif iCawL > 0 then\nturnoff2i nstrnum(SCawN), 0, 0\nendif\niCawK += 1\nod\n"
+          << "while iCawK < iCawLen do\nSCawN = gSCawClips[iCawK]\niCawL strlen SCawN\nif iCawL > 0 then\nturnoff2i nstrnum(SCawN), 0, 1\nendif\niCawK += 1\nod\n"
           << "turnoff2i nstrnum(\"CawAuto\"), 0, 0\n";
         // VST note events live in separate child instruments. Release those
         // too, so a loop wrap or transport stop sends their note-offs.
@@ -1549,7 +1625,7 @@ std::string buildCsd(const Project& p, const std::string& mode, double fromTime,
             if (track.kind == 3 || track.kind == 4)
                 o << "turnoff2i nstrnum(\"CawVstNote_" << track.id << "\"), 0, 1\n";
         o << "endin\n\n"
-          << "instr CawStopOne\niCawP6 = p6\nSCawN = gSCawClips[p4 - 1]\nturnoff2i nstrnum(SCawN), 0, 0\nendin\n\n"
+          << "instr CawStopOne\niCawP6 = p6\nSCawN = gSCawClips[p4 - 1]\nturnoff2i nstrnum(SCawN), 0, 1\nendin\n\n"
           << "opcode CawNum, i, S\nSIn xin\niLen strlen SIn\niJ = 1\niN = 0\n"          // the digits of a text as a number (a CR / LF or an empty text does no harm)
           << "while iJ <= iLen do\niC strchar SIn, iJ\nif iC >= 48 && iC <= 57 then\niN = iN * 10 + iC - 48\nendif\niJ += 1\nod\nxout iN\nendop\n\n"
           ;

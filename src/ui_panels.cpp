@@ -2298,9 +2298,10 @@ void drawMeterPanel(float dt, float width, float belowH) {
 
     // the FX button: under the master meter, same width and centering as the master gain box
     ImGui::SetCursorScreenPos(ImVec2(bx0 + (barGroupW - gainBoxW) * .5f - S(2), mB.y - S(28)));
-    if (g_masterFxOpen) pushBtnOn(ImVec4(0.20f, 0.42f, 0.24f, 1.f));
+    const bool wasMasterFxOpen = g_masterFxOpen;
+    if (wasMasterFxOpen) pushBtnOn(ImVec4(0.20f, 0.42f, 0.24f, 1.f));
     if (ImGui::Button("FX##master", ImVec2(gainBoxW + S(4), 0))) g_masterFxOpen = !g_masterFxOpen;
-    if (g_masterFxOpen) ImGui::PopStyleColor(3);
+    if (wasMasterFxOpen) ImGui::PopStyleColor(3);
     if (ImGui::IsItemHovered()) helpTip("Master FX: up to 8 VST effects, processed in order on the master mix (after every engine, before the master gain). Only for CAW's audio streams - a command-line Csound keeps its own output.");
     endChildTight();
     ImGui::PopStyleColor();
@@ -3813,25 +3814,40 @@ void drawMasterFxWindow() {
     winMaxPrepareT("Master FX###master_fx");
     if (ImGui::Begin("Master FX###master_fx", &open, ImGuiWindowFlags_NoCollapse)) {
         winMaxTitleButtonT("Master FX###master_fx");
-        ImGui::TextDisabled("Up to 8 VST effects, processed in order on the master mix (after every engine, before the master gain). Runs on CAW's audio streams; a command-line Csound keeps its own output.");
-        if (ImGui::IsItemHovered()) helpTip("Load effects top to bottom: the signal flows 1 -> 2 -> ... -> 8. On/off, the plugin's editor and remove work while the engine plays.");
+        ImGui::TextColored(ImVec4(1.f, .66f, .20f, 1.f), "MASTER FX");
+        ImGui::SameLine();
+        ImGui::TextDisabled("effects in order on the master mix (after every engine, before the master gain)");
+        if (ImGui::IsItemHovered()) helpTip("Load effects top to bottom: the signal flows 1 -> 2 -> ... The checkbox bypasses an effect (the order is kept), III opens its editor, - removes it. Works while the engine plays. Runs on CAW's audio streams; a command-line Csound keeps its own output.");
         const auto snapshot = masterfx::rack().view();
 #ifdef CAW_VST3
         vstui::startScan();   // the catalog is the same one the VSTe panel scans; without this the list would be empty
 #endif
         const auto plugins = vstui::catalogSnapshot();
         const bool scanDone = vstui::catalog().done;
-        for (int i = 0; i < masterfx::kSlots; ++i) {
+        // Like the VSTe inserts: only the lines in use are shown (line 1 is always there), + adds the next one.
+        int loaded = 0;
+        for (int i = 0; i < masterfx::kSlots; ++i) if (snapshot[(size_t)i].loaded || !snapshot[(size_t)i].name.empty()) loaded = i + 1;
+        static int wantRows = 1;
+        const int rows = std::min(masterfx::kSlots, std::max(1, std::max(wantRows, loaded)));
+        for (int i = 0; i < rows; ++i) {
             ImGui::PushID(i);
             const masterfx::SlotView& sv = snapshot[(size_t)i];
-            if (i > 0) ImGui::Separator();
-            if (ImGui::SmallButton(sv.on && sv.loaded ? "on" : "off")) masterfx::rack().setOn(i, !sv.on);   // toggle: off = bypassed, the chain keeps its order
-            if (ImGui::IsItemHovered()) helpTip(sv.on ? "Bypass this effect (the chain order is kept)" : "Enable this effect");
+            bool on = sv.on && sv.loaded;
+            if (!sv.loaded) ImGui::BeginDisabled();
+            if (ImGui::Checkbox("##mfx_on", &on)) masterfx::rack().setOn(i, on);   // off = bypassed, the chain keeps its order
+            if (!sv.loaded) ImGui::EndDisabled();
+            if (ImGui::IsItemHovered()) helpTip("Turn this effect on / off (bypass). The chain order is kept; works while the engine plays.");
             ImGui::SameLine();
-            ImGui::TextDisabled("%d.", i + 1);
+            if (ImGui::SmallButton("-##mfx_remove")) {   // remove: the slot is freed, the chain order closes the gap, the row disappears
+                masterfx::rack().clear(i);
+                wantRows = std::max(1, rows - 1);
+            }
+            if (ImGui::IsItemHovered()) helpTip("Remove this effect from the master chain (the row disappears).");
+            ImGui::SameLine();
+            ImGui::TextDisabled("%d", i + 1);
             ImGui::SameLine();
             const std::string current = sv.name.empty() ? "(empty) - choose an effect..." : sv.name;
-            ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - S(120));
+            ImGui::SetNextItemWidth(std::max(S(160), ImGui::GetContentRegionAvail().x - (sv.loaded ? S(48) : S(8))));
             if (caw_ui::beginCombo("##mfx_pick", current.c_str())) {
                 static char filter[128] = "";
                 if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
@@ -3863,11 +3879,16 @@ void drawMasterFxWindow() {
                     std::string err;
                     if (!masterfx::rack().showEditor(i, sv.name + " (Master FX " + std::to_string(i + 1) + ")", err)) logLine("[caw] Master FX editor: " + err);
                 }
+                if (ImGui::IsItemHovered()) helpTip("Open this effect's editor window.");
             }
-            ImGui::SameLine();
-            if (ImGui::SmallButton("-")) masterfx::rack().clear(i);   // remove: the slot is freed, the chain order closes the gap
-            if (ImGui::IsItemHovered()) helpTip("Remove this effect from the master chain.");
+            ImGui::PopID();
         }
+        if (rows < masterfx::kSlots) {
+            if (ImGui::SmallButton("+##mfx_add")) wantRows = rows + 1;   // the next line, like "+" under the VSTe inputs
+            if (ImGui::IsItemHovered()) helpTip("Add another effect to the master chain, up to 8.");
+            ImGui::SameLine();
+        }
+        ImGui::TextDisabled("%d / %d", loaded, masterfx::kSlots);
     }
     ImGui::End();
     g_masterFxOpen = open;

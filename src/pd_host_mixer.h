@@ -78,9 +78,18 @@ public:
         ctrlIn_.drain([&](const ctrlbus::Msg& m){
             for(auto& clip:sink_.clips)if(clip.pd){ if(m.key)clip.pd->keyIn(m.d1,m.down); else clip.pd->midiIn(m.status,m.d1,m.d2); }
         });
+        {   // a clip instance that started after the values were sent gets the current hub values once
+            std::string why;
+            for(auto& clip:sink_.clips)if(clip.pd&&!clip.hubSynced) {
+                for(const auto& entry:hubAll_)clip.pd->numberLocal("cawr-"+entry.first,static_cast<float>(entry.second),why);
+                clip.hubSynced=true;
+            }
+        }
     }
+    std::map<std::string,double> hubAll_;   // every hub value delivered so far (last value per name)
     ctrlbus::Reader ctrlIn_;
     void deliverHub(const std::map<std::string,double>& values) {
+        for(const auto& entry:values)hubAll_[entry.first]=entry.second;
         std::string why;
         for(auto& clip:sink_.clips)if(clip.pd)
             for(const auto& entry:values)

@@ -1,3 +1,4 @@
+#include "ctrl_bus.h"
 #include "app_shared.h"
 #include "sample_recorder.h"
 #include "key_commands.h"
@@ -283,6 +284,72 @@ void duplicateSelectedClips() {
         g_selTrack = item.first;
         g_selClip = (int)lane.clips.size() - 1;
     }
+}
+#include "app.h"
+// ---- CONTROLLER TAKES: the recorded MIDI clips of a controller track. A take is a region; the notes (ctrlEvents)
+// and the CC / bend / aftertouch / CAW lane points inside its time range belong to it and travel with it.
+static Track* takeTrack(int trackId) { for (Track& t : g_proj.tracks) if (t.id == trackId && t.kind == 8) return &t; return nullptr; }
+static bool takeOwnsEvent(const Track::CtrlTake& k, const Track::CtrlEvent& e) { return e.t >= k.start - 1e-9 && e.t < k.start + k.dur - 1e-9; }
+static bool takeOwnsPoint(const Track::CtrlTake& k, const AutoPoint& p) { return p.t >= k.start - 1e-9 && p.t <= k.start + k.dur + 1e-9; }
+static void takeSortAll(Track& t) {
+    std::stable_sort(t.ctrlEvents.begin(), t.ctrlEvents.end(), [](const Track::CtrlEvent& a, const Track::CtrlEvent& b) { return a.t < b.t; });
+    for (auto& kv : t.automation)
+        std::stable_sort(kv.second.begin(), kv.second.end(), [](const AutoPoint& a, const AutoPoint& b) { return a.t < b.t; });
+}
+// Start moving a take: split the track's data into "outside" (stays) and "inside" (travels).
+static void takeBeginMove(Track& t, int idx) {
+    g_takeOrig = t.ctrlTakes[(size_t)idx];
+    g_takeBaseEv.clear(); g_takeHeldEv.clear(); g_takeBaseLane.clear(); g_takeHeldLane.clear();
+    for (const Track::CtrlEvent& e : t.ctrlEvents) (takeOwnsEvent(g_takeOrig, e) ? g_takeHeldEv : g_takeBaseEv).push_back(e);
+    for (const auto& [name, pts] : t.automation) {
+        std::vector<AutoPoint> in, out;
+        for (const AutoPoint& p : pts) (takeOwnsPoint(g_takeOrig, p) ? in : out).push_back(p);
+        if (in.empty()) continue;
+        g_takeHeldLane[name] = std::move(in);
+        g_takeBaseLane[name] = std::move(out);
+    }
+    g_autoSel.clear(); g_autoSelMulti.clear();
+}
+// Put the take (and everything inside it) at newStart. Always computed from the state at the start of the move,
+// so dragging back and forth never loses data. Points of the lanes under the new place are replaced.
+static void takeMoveTo(Track& t, int idx, double newStart) {
+    newStart = std::max(0.0, newStart);
+    const double dt = newStart - g_takeOrig.start;
+    Track::CtrlTake& k = t.ctrlTakes[(size_t)idx];
+    k.start = newStart;
+    t.ctrlEvents = g_takeBaseEv;
+    for (Track::CtrlEvent e : g_takeHeldEv) { e.t += dt; t.ctrlEvents.push_back(e); }
+    for (const auto& [name, held] : g_takeHeldLane) {
+        std::vector<AutoPoint>& lane = t.automation[name];
+        lane.clear();
+        for (const AutoPoint& p : g_takeBaseLane[name])
+            if (!(p.t >= newStart - 1e-9 && p.t <= newStart + k.dur + 1e-9)) lane.push_back(p);
+        for (AutoPoint p : held) { p.t += dt; lane.push_back(p); }
+        std::stable_sort(lane.begin(), lane.end(), [](const AutoPoint& a, const AutoPoint& b) { return a.t < b.t; });
+    }
+}
+static void takeEndMove(Track& t) {
+    takeSortAll(t);
+    g_takeBaseEv.clear(); g_takeHeldEv.clear(); g_takeBaseLane.clear(); g_takeHeldLane.clear();
+    g_takeDragMode = 0;
+}
+int takeCreate(Track& t, double start, double dur) {
+    Track::CtrlTake k;
+    k.start = std::max(0.0, start); k.dur = std::max(0.05, dur);
+    k.name = "Take " + std::to_string(t.ctrlTakes.size() + 1);
+    t.ctrlTakes.push_back(k);
+    return (int)t.ctrlTakes.size() - 1;
+}
+// Delete a take together with its notes and lane points.
+static void takeDelete(Track& t, int idx) {
+    if (idx < 0 || idx >= (int)t.ctrlTakes.size()) return;
+    const Track::CtrlTake k = t.ctrlTakes[(size_t)idx];
+    t.ctrlEvents.erase(std::remove_if(t.ctrlEvents.begin(), t.ctrlEvents.end(), [&](const Track::CtrlEvent& e) { return takeOwnsEvent(k, e); }), t.ctrlEvents.end());
+    for (auto& kv : t.automation)
+        kv.second.erase(std::remove_if(kv.second.begin(), kv.second.end(), [&](const AutoPoint& p) { return takeOwnsPoint(k, p); }), kv.second.end());
+    t.ctrlTakes.erase(t.ctrlTakes.begin() + idx);
+    for (Track::CtrlTake& o : t.ctrlTakes) o.editorOpen = false;   // the indexes shifted: close the take editors of this track
+    g_takeTrackId = -1; g_takeIdx = -1; g_takeDragMode = 0; g_autoSel.clear(); g_autoSelMulti.clear();
 }
 #include "app.h"
 void deleteSelectedMidiClips() {
@@ -2527,6 +2594,66 @@ void drawArrange(float belowH, float rightW) {
             }
         }
     }
+    // CONTROLLER TAKES (controller track lane): click = select, drag = move the take with its notes and CC points,
+    // drag the right edge = resize, double-click = open the editor, double-click on empty space = new take, right-click = menu.
+    if (inBody && !consumed && g_drag == Drag::None && g_mcDragId < 0 && g_takeDragMode == 0) {
+        for (int ti = 0; ti < nT; ++ti) {
+            Track& track = g_proj.tracks[(size_t)ti];
+            if (track.kind != 8 || trackFrozen(track)) continue;
+            const float laneTop = yTop[(size_t)ti] + S(3), laneBottom = baseBottom[(size_t)ti] - S(3);
+            if (m.y < laneTop || m.y >= laneBottom) continue;
+            int target = -1;
+            for (int k = (int)track.ctrlTakes.size() - 1; k >= 0; --k) {
+                const Track::CtrlTake& c = track.ctrlTakes[(size_t)k];
+                if (xt(m.x) >= c.start && xt(m.x) <= c.start + c.dur) { target = k; break; }
+            }
+            if (target >= 0 && tx(track.ctrlTakes[(size_t)target].start + track.ctrlTakes[(size_t)target].dur) - m.x < S(8))
+                ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+            const bool left = ImGui::IsMouseClicked(0), right = ImGui::IsMouseClicked(1);
+            if (!left && !right) break;
+            g_selTrack = ti;
+            if (target >= 0) {
+                g_takeTrackId = track.id; g_takeIdx = target;
+                if (right) {
+                    g_takeCtxTrack = track.id; g_takeCtxIdx = target;
+                    ImGui::OpenPopup("##take_context");
+                } else if (ImGui::IsMouseDoubleClicked(0)) {
+                    track.ctrlTakes[(size_t)target].editorOpen = true;
+                } else {
+                    const Track::CtrlTake& hc = track.ctrlTakes[(size_t)target];
+                    g_selClips.clear(); g_selClip = -1; g_selMidiClips.clear();
+                    historyFlush();
+                    takeBeginMove(track, target);
+                    g_takeAnchorT = xt(m.x);
+                    g_takeDragMode = (tx(hc.start + hc.dur) - m.x < S(8)) ? 2 : 1;
+                }
+                consumed = true;
+            } else if (left && ImGui::IsMouseDoubleClicked(0)) {
+                historyFlush();
+                g_takeIdx = takeCreate(track, clampTimelineTime(xt(m.x)), 2.0);
+                g_takeTrackId = track.id;
+                g_selClips.clear(); g_selClip = -1; g_selMidiClips.clear();
+                consumed = true;
+            } else if (left) {
+                g_takeTrackId = -1; g_takeIdx = -1;   // click on empty space: no take selected (the click is used as before)
+            }
+            break;
+        }
+    }
+    if (g_takeDragMode != 0) {
+        Track* tt = takeTrack(g_takeTrackId);
+        if (!tt || g_takeIdx < 0 || g_takeIdx >= (int)tt->ctrlTakes.size()) {
+            g_takeDragMode = 0; g_takeBaseEv.clear(); g_takeHeldEv.clear(); g_takeBaseLane.clear(); g_takeHeldLane.clear();
+        } else if (!ImGui::IsMouseDown(0)) {
+            if (g_takeDragMode == 1) takeEndMove(*tt); else g_takeDragMode = 0;
+            historyFlush();
+        } else if (g_takeDragMode == 1) {
+            takeMoveTo(*tt, g_takeIdx, g_takeOrig.start + (xt(m.x) - g_takeAnchorT));
+        } else if (g_takeDragMode == 2) {
+            Track::CtrlTake& k = tt->ctrlTakes[(size_t)g_takeIdx];
+            k.dur = std::max(0.05, clampTimelineTime(xt(m.x)) - k.start);
+        }
+    }
     if (g_mcDragId >= 0) {
         MidiClip* dragged = findMidiClip(g_mcDragId);
         if (!dragged || !ImGui::IsMouseDown(0)) {
@@ -3111,7 +3238,13 @@ void drawArrange(float belowH, float rightW) {
         // one Del removes everything that is selected, on every lane: MIDI regions AND Csound clips (the dots went above)
         if (!g_selMidiClips.empty()) deleteSelectedMidiClips();
         if (!g_selClips.empty()) deleteSelectedClips();
+        if (g_takeTrackId >= 0 && g_selClips.empty() && !hasAutoSelection())   // a selected controller take (with its notes and CC points)
+            if (Track* tt = takeTrack(g_takeTrackId)) { historyFlush(); takeDelete(*tt, g_takeIdx); }
     }
+    if (arrangeKeys && g_takeTrackId >= 0 && g_selMidiClips.empty() && !g_selClips.empty()) { g_takeTrackId = -1; g_takeIdx = -1; }   // another kind of clip took over the selection
+    if (arrangeKeys && g_takeTrackId >= 0 && g_selMidiClips.empty() &&
+        (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false)))   // Enter opens the selected take
+        if (Track* tt = takeTrack(g_takeTrackId)) if (g_takeIdx >= 0 && g_takeIdx < (int)tt->ctrlTakes.size()) tt->ctrlTakes[(size_t)g_takeIdx].editorOpen = true;
     if (arrangeKeys && (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false)) && !g_selMidiClips.empty()) {
         // Enter: the selected MIDI clips open together in ONE piano roll (a single one opens its own piano roll)
         if (g_selMidiClips.size() == 1) { if (MidiClip* one = findMidiClip(*g_selMidiClips.begin())) one->editorOpen = true; }
@@ -4095,16 +4228,44 @@ void drawArrange(float belowH, float rightW) {
                         ? "Lock the rack: render its current sources through the plugins into one WAV, without freezing the sources first. Much less CPU; the sources are muted until you unlock the rack."
                         : "Lock the track (freeze): render the whole track into a WAV file and lock it. The engines stop processing the track (much less CPU) and the WAV plays instead. The track cannot be edited until you unlock it. Mute / solo and the volume fader keep working."));
             }
+            ImVec2 scoMin(0.f, 0.f), scoMax(0.f, 0.f);   // the SCO button's box: the controller track's input LED sits right of it
             if (fitsRow(smallBtnW("SCO", S(7)))) {
                 ImGui::SameLine(0, S(8));
                 { ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(std::round(S(7)), m2));   // Button (not SmallButton): the label centers vertically
                   ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.5f, 0.f));   // top-aligned text line: ImGui does not re-center it, so the ink lands exactly on the box center (padding is the integer ink offset)
                   const bool scoClicked = ImGui::Button("SCO##trk", ImVec2(0.f, row2Hq));   // explicit height: the cap ink sits exactly on the box center
                   prevRight = ImGui::GetItemRectMax().x;
+                  scoMin = ImGui::GetItemRectMin(); scoMax = ImGui::GetItemRectMax();
                   if (scoClicked) ImGui::OpenPopup("track_score_popup");
                   ImGui::PopStyleVar(2); }
                 if (ImGui::IsItemHovered()) helpTip(t.kind == 2 ? "Score: the lane of the whole graph. Give it the same name as another track and the graph is drawn in that track's lane (overlap or separated)." : "Score: the name of this track lane (the same name = the same lane) and how it shows");
                 if (ImGui::BeginPopup("track_score_popup")) { drawTrackScoreMenu(t); ImGui::EndPopup(); }
+            }
+            if (t.kind == 8 && scoMax.x > 0.f) {
+                {   // input LED, right of SCO: green flash on incoming MIDI / virtual controller, red ring while this track is writing
+                    const float rr = S(3.5f);
+                    const ImVec2 c(scoMax.x + S(8), (scoMin.y + scoMax.y) * 0.5f);
+                    const bool in = ctrlbus::inputActive();
+                    const bool writing = t.ctrlRecord && g_timelineRun;
+                    ImDrawList* hdl = ImGui::GetWindowDrawList();
+                    hdl->AddCircleFilled(c, rr, in ? IM_COL32(80, 240, 110, 255) : IM_COL32(40, 60, 45, 255));
+                    if (writing) hdl->AddCircle(c, rr + S(1.5f), IM_COL32(240, 60, 60, 255), 0, S(1.5f));
+                    prevRight = c.x + rr + S(2);
+                }
+                if (fitsRow(smallBtnW("SND", S(7)))) {   // SND: where this controller track sends its notes and CC lanes
+                    ImGui::SameLine(0, S(18));
+                    const bool sndOn = t.ctrlSndOpen;
+                    if (sndOn) pushBtnOn(ImVec4(0.20f, 0.42f, 0.24f, 1.f));
+                    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(std::round(S(7)), m2));
+                    ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.5f, 0.f));
+                    if (ImGui::Button("SND##ctlsnd", ImVec2(0.f, row2Hq))) t.ctrlSndOpen = !sndOn;
+                    ImGui::PopStyleVar(2);
+                    prevRight = ImGui::GetItemRectMax().x;
+                    if (sndOn) ImGui::PopStyleColor(3);
+                    if (ImGui::IsItemHovered()) helpTip("%s", t.ctrlRoutes.empty()
+                        ? "Sends: choose the tracks / clips that receive this controller's notes and CC lanes. With no send, everything goes to every VST track and engine."
+                        : "Sends: where this controller track sends its notes (MIDI) and CC lanes (parameters).");
+                }
             }
         }
         ImGui::PopID();
@@ -4642,6 +4803,36 @@ void drawArrange(float belowH, float rightW) {
                 g_selClip = -1;
                 setPrimaryFromSet();
                 g_ctxClipId = -1;
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        ImGui::EndPopup();
+    }
+
+    // ---- right-click menu of a controller take
+    if (ImGui::BeginPopup("##take_context")) {
+        Track* tt = takeTrack(g_takeCtxTrack);
+        if (!tt || g_takeCtxIdx < 0 || g_takeCtxIdx >= (int)tt->ctrlTakes.size()) {
+            ImGui::CloseCurrentPopup();
+        } else {
+            Track::CtrlTake& k = tt->ctrlTakes[(size_t)g_takeCtxIdx];
+            ImGui::TextDisabled("MIDI take on %s", tt->name.c_str());
+            ImGui::SetNextItemWidth(S(160));
+            inputStr("##take_ctx_name", k.name, 0);
+            ImGui::SetNextItemWidth(S(120));
+            double start = k.start;
+            if (ImGui::InputDouble("Start (s)##take_ctx", &start, 0.0, 0.0, "%.3f")) {   // moves the notes and CC points with it
+                historyFlush(); takeBeginMove(*tt, g_takeCtxIdx); takeMoveTo(*tt, g_takeCtxIdx, start); takeEndMove(*tt); historyFlush();
+            }
+            ImGui::SetNextItemWidth(S(120));
+            double dur = k.dur;
+            if (ImGui::InputDouble("Duration (s)##take_ctx", &dur, 0.0, 0.0, "%.3f")) k.dur = std::max(0.05, dur);
+            ImGui::Separator();
+            if (ImGui::MenuItem("Open (notes and CC lanes)", "Enter / double-click")) { k.editorOpen = true; ImGui::CloseCurrentPopup(); }
+            ImGui::Separator();
+            if (ImGui::MenuItem("Delete take (with its notes and CC points)", "Del")) {
+                historyFlush(); takeDelete(*tt, g_takeCtxIdx); historyFlush();
+                g_takeCtxTrack = -1; g_takeCtxIdx = -1;
                 ImGui::CloseCurrentPopup();
             }
         }
@@ -6507,5 +6698,292 @@ void drawMidiEditor() {
 }
 #include "app.h"
 
+#include "app.h"
+// MIDI take editor: the notes of one controller take as a piano roll (move, resize, add, delete) and, under it, every
+// CC / bend / aftertouch / CAW lane that has points inside the take (move the dots, add, delete). The take's Start
+// moves everything with it. Times are absolute timeline seconds.
+void drawTakeEditor() {
+    struct NoteO { int idx; double t; int pitch; };
+    static std::set<int> sel;                         // selected notes (indexes in Track::ctrlEvents)
+    static int dragMode = 0, grabPitch = 0;           // 1 move, 2 resize
+    static double grabT = 0.0;
+    static std::vector<NoteO> orig;
+    static std::string dotLane; static int dotIdx = -1; static bool dotDrag = false;
+    static std::map<int, std::pair<int, int>> range;  // editor key -> visible pitch range (only grows while it is open)
+    static std::map<int, std::pair<float, float>> view;   // editor key -> pixels per second, scroll
+    for (size_t ti = 0; ti < g_proj.tracks.size(); ++ti)
+    for (size_t ki = 0; ki < g_proj.tracks[ti].ctrlTakes.size(); ++ki) {
+        Track& t = g_proj.tracks[ti];
+        if (t.kind != 8) continue;
+        Track::CtrlTake& k = t.ctrlTakes[ki];
+        if (!k.editorOpen) { range.erase(t.id * 1000 + (int)ki); view.erase(t.id * 1000 + (int)ki); continue; }
+        const int key = t.id * 1000 + (int)ki;
+        ImGui::SetNextWindowSize(ImVec2(S(980), S(640)), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowPos(ImVec2(S(260), S(110)), ImGuiCond_FirstUseEver);
+        const std::string title = "MIDI take - " + t.name + " / " + k.name + "###take_editor_" + std::to_string(key);
+        bool open = true;
+        if (ImGui::Begin(title.c_str(), &open, ImGuiWindowFlags_NoCollapse)) {
+            ImGuiIO& io = ImGui::GetIO();
+            const ImVec2 mouse = io.MousePos;
+            if (!view.count(key)) view[key] = {std::min(kPpsMax, std::max(kPpsMin, (float)((S(980) - S(120)) / std::max(0.5, k.dur + 0.5)))), (float)std::max(0.0, k.start - 0.25)};
+            float& pps = view[key].first; float& scrollX = view[key].second;
+            const uint32_t rgb = t.color ? t.color : 0xC8A0E6u;
+            auto col = [&](int a) { return IM_COL32((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255, a); };
+
+            // ---- name / timing
+            ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("Name"); ImGui::SameLine();
+            ImGui::SetNextItemWidth(S(140)); inputStr("##take_ed_name", k.name, 0);
+            ImGui::SameLine(); ImGui::SetNextItemWidth(S(95));
+            double st = k.start;
+            if (ImGui::InputDouble("Start (s)##take_ed", &st, 0.0, 0.0, "%.3f")) {
+                historyFlush(); takeBeginMove(t, (int)ki); takeMoveTo(t, (int)ki, st); takeEndMove(t); historyFlush(); sel.clear(); dotIdx = -1;
+            }
+            if (ImGui::IsItemHovered()) helpTip("Moves the take with all its notes and CC points.");
+            ImGui::SameLine(); ImGui::SetNextItemWidth(S(95));
+            double du = k.dur;
+            if (ImGui::InputDouble("Duration (s)##take_ed", &du, 0.0, 0.0, "%.3f")) k.dur = std::max(0.05, du);
+            if (ImGui::IsItemHovered()) helpTip("The take owns the notes and CC points inside its time range.");
+            ImGui::SameLine();
+            midiZoomSlider("##take_zoom", pps);
+
+            // ---- selected note
+            for (auto it = sel.begin(); it != sel.end();)
+                it = (*it < 0 || *it >= (int)t.ctrlEvents.size() || t.ctrlEvents[(size_t)*it].type != 0x90) ? sel.erase(it) : std::next(it);
+            if (sel.size() == 1) {
+                Track::CtrlEvent& e = t.ctrlEvents[(size_t)*sel.begin()];
+                ImGui::Text("Note %s", midiPitchName(e.a));
+                int p = e.a; ImGui::SameLine(); ImGui::SetNextItemWidth(S(90));
+                if (ImGui::InputInt("##take_pitch", &p, 0, 0)) e.a = std::min(127, std::max(0, p));
+                ImGui::SameLine(); ImGui::SetNextItemWidth(S(110)); ImGui::InputDouble("##take_nstart", &e.t, 0.0, 0.0, "@%.3f s");
+                e.t = std::max(0.0, e.t);
+                ImGui::SameLine(); ImGui::SetNextItemWidth(S(100)); ImGui::InputDouble("##take_ndur", &e.dur, 0.0, 0.0, "%.3f s");
+                e.dur = std::max(0.001, e.dur);
+                int v = e.b; ImGui::SameLine(); ImGui::Text("Vel"); ImGui::SameLine(0, S(4)); ImGui::SetNextItemWidth(S(70));
+                if (ImGui::InputInt("##take_vel", &v, 0, 0)) e.b = std::min(127, std::max(1, v));
+                int ch = e.ch + 1; ImGui::SameLine(); ImGui::Text("Ch"); ImGui::SameLine(0, S(4)); ImGui::SetNextItemWidth(S(60));
+                if (ImGui::InputInt("##take_ch", &ch, 0, 0)) e.ch = std::min(15, std::max(1, ch)) - 1;
+            } else if (sel.size() > 1) {
+                ImGui::Text("%d notes selected (drag to move them together)", (int)sel.size());
+            } else {
+                ImGui::TextDisabled("Double-click an empty cell to add a note, click a note to select (Ctrl adds), drag to move, drag the right edge to resize, Del removes.");
+            }
+
+            // ---- data of the take: pitch range, lanes
+            auto& rg = range[key];   // rg.first = lowest visible pitch (the slider), like the engine MIDI editor
+            if (!range.count(key) || (rg.first == 0 && rg.second == 0)) {
+                int lo = 127, hi = 0;
+                for (const Track::CtrlEvent& e : t.ctrlEvents) if (e.type == 0x90 && takeOwnsEvent(k, e)) { lo = std::min(lo, e.a); hi = std::max(hi, e.a); }
+                if (lo > hi) { lo = 60; hi = 60; }
+                rg.first = std::min(127 - kMidiVisiblePitches + 1, std::max(0, (lo + hi) / 2 - kMidiVisiblePitches / 2));
+                rg.second = 1;   // initialised
+            }
+            midiPitchSlider("##take_pitch_range", rg.first);
+            ImGui::SameLine();
+            const int pitchLow = rg.first, pitchHigh = pitchLow + kMidiVisiblePitches - 1;
+            std::vector<std::string> lanes;
+            for (const auto& [name, pts] : t.automation) {
+                bool any = false;
+                for (const AutoPoint& p : pts) if (takeOwnsPoint(k, p)) { any = true; break; }
+                if (any) lanes.push_back(name);
+            }
+            const float keyW = S(64), rowH = S(kMidiRowH), laneH = S(72), laneGap = S(5), rulerH = S(24);
+            const float rollH = rowH * (float)kMidiVisiblePitches;
+            const float totalH = rulerH + rollH + S(8) + (lanes.empty() ? S(22) : (float)lanes.size() * (laneH + laneGap));
+            ImGui::BeginChild("##take_canvas_child", ImVec2(0, 0), true, ImGuiWindowFlags_HorizontalScrollbar);
+            const ImVec2 origin = ImGui::GetCursorScreenPos();
+            const ImVec2 avail = ImGui::GetContentRegionAvail();
+            ImGui::InvisibleButton("##take_canvas", ImVec2(std::max(avail.x, S(200)), totalH));
+            const bool hovered = ImGui::IsItemHovered();
+            const float gridX = origin.x + keyW, right = origin.x + std::max(avail.x, S(200));
+            const float pitchY = origin.y + rulerH;
+            const double viewStart = std::max(0.0, (double)scrollX);
+            auto timeX = [&](double tt) { return gridX + (float)((tt - viewStart) * pps); };
+            auto xTime = [&](float x) { return viewStart + (double)(x - gridX) / std::max(1.f, pps); };
+            if (hovered && io.KeyCtrl && io.MouseWheel != 0.f) pps = std::min(kPpsMax, std::max(kPpsMin, pps * (1.f + 0.12f * io.MouseWheel)));
+            else if (hovered && (io.MouseWheelH != 0.f || (io.KeyShift && io.MouseWheel != 0.f))) {
+                const float w = io.MouseWheelH != 0.f ? io.MouseWheelH : io.MouseWheel;
+                scrollX = std::max(0.f, scrollX - w * 60.f / std::max(1.f, pps));
+            }
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            dl->PushClipRect(origin, ImVec2(right, origin.y + totalH), true);
+            dl->AddRectFilled(origin, ImVec2(right, origin.y + totalH), IM_COL32(22, 23, 26, 255));
+            dl->AddRectFilled(ImVec2(origin.x, origin.y), ImVec2(right, pitchY), IM_COL32(31, 32, 36, 255));
+            const double viewEnd = viewStart + (right - gridX) / std::max(1.f, pps);
+            double step = 0.25; while (step * pps < S(44)) step *= 2.0;
+            const float gridBottom = origin.y + totalH;
+            for (long long g = (long long)std::floor(viewStart / step); g * step <= viewEnd; ++g) {
+                const float x = timeX(g * step);
+                if (x < gridX) continue;
+                dl->AddLine(ImVec2(x, pitchY), ImVec2(x, gridBottom), IM_COL32(40, 41, 46, 255));
+                char lab[24]; std::snprintf(lab, sizeof(lab), "%.2fs", g * step);
+                dl->AddText(ImVec2(x + S(3), origin.y + S(4)), IM_COL32(174, 175, 183, 255), lab);
+            }
+            for (int pitch = pitchHigh; pitch >= pitchLow; --pitch) {
+                const float y0 = pitchY + (pitchHigh - pitch) * rowH;
+                const bool black = pitch % 12 == 1 || pitch % 12 == 3 || pitch % 12 == 6 || pitch % 12 == 8 || pitch % 12 == 10;
+                dl->AddRectFilled(ImVec2(gridX, y0), ImVec2(right, y0 + rowH), black ? IM_COL32(27, 28, 32, 200) : IM_COL32(35, 36, 40, 200));
+                dl->AddLine(ImVec2(origin.x, y0 + rowH), ImVec2(right, y0 + rowH), IM_COL32(48, 49, 55, 255));
+                dl->AddText(ImVec2(origin.x + S(4), y0), pitch % 12 == 0 ? IM_COL32(210, 211, 218, 255) : IM_COL32(138, 140, 148, 255), midiPitchName(pitch));
+            }
+            {   // the take's own range: the rest is dimmed
+                const float x0 = timeX(k.start), x1 = timeX(k.start + k.dur);
+                if (x0 > gridX) dl->AddRectFilled(ImVec2(gridX, pitchY), ImVec2(std::min(x0, right), gridBottom), IM_COL32(0, 0, 0, 120));
+                if (x1 < right) dl->AddRectFilled(ImVec2(std::max(x1, gridX), pitchY), ImVec2(right, gridBottom), IM_COL32(0, 0, 0, 120));
+                if (x0 >= gridX && x0 <= right) dl->AddLine(ImVec2(x0, origin.y), ImVec2(x0, gridBottom), col(220), S(2));
+                if (x1 >= gridX && x1 <= right) dl->AddLine(ImVec2(x1, origin.y), ImVec2(x1, gridBottom), col(220), S(2));
+            }
+            // notes (only the ones inside the take are editable; others are shown dim)
+            for (int ni = 0; ni < (int)t.ctrlEvents.size(); ++ni) {
+                const Track::CtrlEvent& e = t.ctrlEvents[(size_t)ni];
+                if (e.type != 0x90 || e.a < pitchLow || e.a > pitchHigh) continue;
+                const float x0 = timeX(e.t), x1 = std::max(x0 + S(5), timeX(e.t + e.dur));
+                if (x1 < gridX || x0 > right) continue;
+                const float y0 = pitchY + (pitchHigh - e.a) * rowH + S(1), y1 = y0 + rowH - S(2);
+                const bool mine = takeOwnsEvent(k, e), selected = sel.count(ni) > 0;
+                dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, y1), col(mine ? (selected ? 255 : 215) : 70), S(2));
+                dl->AddRect(ImVec2(x0, y0), ImVec2(x1, y1), selected ? IM_COL32(255, 255, 255, 255) : IM_COL32(0, 0, 0, 150), S(2));
+                if (x1 - x0 > S(24)) { char v[16]; std::snprintf(v, sizeof(v), "%d", e.b); dl->AddText(ImVec2(x0 + S(3), y0 - S(1)), IM_COL32(255, 255, 255, 230), v); }
+            }
+            // lanes
+            std::vector<float> laneTop;
+            float laneY = pitchY + rollH + S(8);
+            if (lanes.empty()) dl->AddText(ImVec2(gridX + S(6), laneY + S(2)), IM_COL32(140, 142, 150, 255), "No CC / bend / aftertouch / CAW lane has points inside this take.");
+            for (const std::string& name : lanes) {
+                laneTop.push_back(laneY);
+                const std::vector<AutoPoint>& pts = t.automation[name];
+                dl->AddRectFilled(ImVec2(gridX, laneY), ImVec2(right, laneY + laneH), IM_COL32(18, 19, 22, 255));
+                dl->AddRect(ImVec2(gridX, laneY), ImVec2(right, laneY + laneH), IM_COL32(48, 49, 55, 255));
+                dl->AddText(ImVec2(origin.x + S(4), laneY + S(4)), IM_COL32(210, 211, 218, 255), name.c_str());
+                auto valY = [&](double v) { return laneY + laneH - S(5) - (float)std::min(1.0, std::max(0.0, v)) * (laneH - S(10)); };
+                int owned = 0; for (const AutoPoint& p : pts) if (takeOwnsPoint(k, p)) ++owned;
+                const bool allDots = owned <= 600;   // a long recorded stroke: only its break points get dots
+                for (size_t pi = 1; pi < pts.size(); ++pi) {
+                    const float xa = timeX(pts[pi - 1].t), xb = timeX(pts[pi].t);
+                    if (xb < gridX || xa > right) continue;
+                    dl->AddLine(ImVec2(xa, valY(pts[pi - 1].v)), ImVec2(xb, valY(pts[pi].v)), col(200), S(1.5f));
+                }
+                for (size_t pi = 0; pi < pts.size(); ++pi) {
+                    const AutoPoint& p = pts[pi];
+                    if (!takeOwnsPoint(k, p) || (!allDots && p.line)) continue;
+                    const float x = timeX(p.t);
+                    if (x < gridX || x > right) continue;
+                    const bool selected = dotIdx == (int)pi && dotLane == name;
+                    dl->AddCircleFilled(ImVec2(x, valY(p.v)), selected ? S(5.5f) : S(4), selected ? IM_COL32(255, 255, 255, 255) : col(255));
+                }
+                laneY += laneH + laneGap;
+            }
+            {   // playhead
+                static bool rulerDrag = false;
+                if (hovered && ImGui::IsMouseClicked(0) && mouse.x >= gridX && mouse.y >= origin.y && mouse.y < pitchY) rulerDrag = true;
+                if (rulerDrag) { if (ImGui::IsMouseDown(0)) { g_play = std::max(0.0, xTime(std::min(right, std::max(gridX, mouse.x)))); g_resync = 2; } else rulerDrag = false; }
+                const float px = timeX(g_play);
+                if (px >= gridX && px <= right) {
+                    dl->AddLine(ImVec2(px, origin.y), ImVec2(px, gridBottom), IM_COL32(255, 90, 80, 255), S(2));
+                    dl->AddTriangleFilled(ImVec2(px - S(5), origin.y), ImVec2(px + S(5), origin.y), ImVec2(px, origin.y + S(9)), IM_COL32(255, 90, 80, 255));
+                }
+            }
+            // ---- mouse: notes
+            auto pitchAt = [&](float y) { return std::min(pitchHigh, std::max(pitchLow, pitchHigh - (int)((y - pitchY) / rowH))); };
+            auto clampIn = [&](double tt) { return std::min(k.start + k.dur - 0.001, std::max(k.start, tt)); };
+            const bool inRoll = mouse.x >= gridX && mouse.y >= pitchY && mouse.y < pitchY + rollH;
+            if (hovered && ImGui::IsMouseClicked(0) && inRoll) {
+                const int pitch = pitchAt(mouse.y); const double tm = xTime(mouse.x);
+                int hit = -1;
+                for (int ni = (int)t.ctrlEvents.size() - 1; ni >= 0; --ni) {
+                    const Track::CtrlEvent& e = t.ctrlEvents[(size_t)ni];
+                    if (e.type == 0x90 && takeOwnsEvent(k, e) && e.a == pitch && tm >= e.t && tm <= e.t + std::max(0.01, e.dur)) { hit = ni; break; }
+                }
+                dotIdx = -1;
+                if (hit >= 0) {
+                    const bool additive = io.KeyCtrl || io.KeyShift;
+                    if (additive) { if (sel.count(hit)) sel.erase(hit); else sel.insert(hit); }
+                    else if (!sel.count(hit)) { sel.clear(); sel.insert(hit); }
+                    if (sel.count(hit)) {
+                        const Track::CtrlEvent& e = t.ctrlEvents[(size_t)hit];
+                        dragMode = mouse.x >= timeX(e.t + e.dur) - S(8) ? 2 : 1;
+                        if (dragMode == 2) { sel.clear(); sel.insert(hit); }
+                        orig.clear(); for (int idx : sel) orig.push_back({idx, t.ctrlEvents[(size_t)idx].t, t.ctrlEvents[(size_t)idx].a});
+                        grabT = tm; grabPitch = pitch;
+                        historyFlush();
+                    }
+                } else if (ImGui::IsMouseDoubleClicked(0)) {
+                    historyFlush();
+                    Track::CtrlEvent e; e.type = 0x90; e.ch = t.ctrlChannel; e.a = pitch; e.b = 100;
+                    e.t = clampIn(tm); e.dur = 0.5;
+                    t.ctrlEvents.push_back(e);
+                    sel.clear(); sel.insert((int)t.ctrlEvents.size() - 1);
+                    historyFlush();
+                } else if (!(io.KeyCtrl || io.KeyShift)) sel.clear();
+            }
+            if (dragMode != 0) {
+                if (!ImGui::IsMouseDown(0)) { dragMode = 0; orig.clear(); historyFlush(); }
+                else if (dragMode == 2 && !orig.empty() && orig[0].idx < (int)t.ctrlEvents.size()) {
+                    Track::CtrlEvent& e = t.ctrlEvents[(size_t)orig[0].idx];
+                    e.dur = std::max(0.001, clampTimelineTime(xTime(mouse.x)) - e.t);
+                } else if (dragMode == 1) {
+                    double dt = xTime(mouse.x) - grabT; int dp = pitchAt(mouse.y) - grabPitch;
+                    for (const NoteO& o : orig) { dt = std::max(dt, k.start - o.t); dt = std::min(dt, k.start + k.dur - 0.001 - o.t); dp = std::min(127 - o.pitch, std::max(-o.pitch, dp)); }
+                    for (const NoteO& o : orig) if (o.idx < (int)t.ctrlEvents.size()) { t.ctrlEvents[(size_t)o.idx].t = o.t + dt; t.ctrlEvents[(size_t)o.idx].a = o.pitch + dp; }
+                }
+            }
+            // ---- mouse: lanes
+            for (size_t li = 0; li < lanes.size(); ++li) {
+                const float top = laneTop[li];
+                std::vector<AutoPoint>& pts = t.automation[lanes[li]];
+                auto valY = [&](double v) { return top + laneH - S(5) - (float)std::min(1.0, std::max(0.0, v)) * (laneH - S(10)); };
+                int owned = 0; for (const AutoPoint& p : pts) if (takeOwnsPoint(k, p)) ++owned;
+                const bool allDots = owned <= 600;
+                const bool inLane = mouse.x >= gridX && mouse.y >= top && mouse.y < top + laneH;
+                if (hovered && ImGui::IsMouseClicked(0) && inLane) {
+                    int hit = -1; float best = S(8);
+                    for (size_t pi = 0; pi < pts.size(); ++pi) {
+                        if (!takeOwnsPoint(k, pts[pi]) || (!allDots && pts[pi].line)) continue;
+                        const float d = std::hypot(timeX(pts[pi].t) - mouse.x, valY(pts[pi].v) - mouse.y);
+                        if (d < best) { best = d; hit = (int)pi; }
+                    }
+                    sel.clear();
+                    if (hit >= 0 && ImGui::IsMouseDoubleClicked(0)) {
+                        historyFlush(); pts.erase(pts.begin() + hit); dotIdx = -1; historyFlush();
+                    } else if (hit >= 0) {
+                        dotLane = lanes[li]; dotIdx = hit; dotDrag = true; historyFlush();
+                    } else if (ImGui::IsMouseDoubleClicked(0)) {
+                        historyFlush();
+                        AutoPoint np; np.t = std::min(k.start + k.dur, std::max(k.start, xTime(mouse.x)));
+                        np.v = std::min(1.0, std::max(0.0, (double)(top + laneH - S(5) - mouse.y) / (laneH - S(10)))); np.line = false;
+                        size_t at = 0; while (at < pts.size() && pts[at].t <= np.t) ++at;
+                        pts.insert(pts.begin() + at, np);
+                        dotLane = lanes[li]; dotIdx = (int)at; historyFlush();
+                    } else dotIdx = -1;
+                }
+                if (dotDrag && dotLane == lanes[li] && dotIdx >= 0 && dotIdx < (int)pts.size()) {
+                    if (!ImGui::IsMouseDown(0)) { dotDrag = false; historyFlush(); }
+                    else {
+                        AutoPoint& p = pts[(size_t)dotIdx];
+                        const double lo = dotIdx > 0 ? pts[(size_t)dotIdx - 1].t : 0.0;
+                        const double hi = dotIdx + 1 < (int)pts.size() ? pts[(size_t)dotIdx + 1].t : 1e9;   // the order of the dots never changes
+                        p.t = std::min(hi, std::max(lo, std::min(k.start + k.dur, std::max(k.start, xTime(mouse.x)))));
+                        p.v = std::min(1.0, std::max(0.0, (double)(top + laneH - S(5) - mouse.y) / (laneH - S(10))));
+                        ImGui::SetTooltip("%s   %.3f s   %.3f", lanes[li].c_str(), p.t, p.v);
+                    }
+                }
+            }
+            if (dotDrag && !ImGui::IsMouseDown(0)) dotDrag = false;
+            // ---- Del: the selected notes or the selected dot
+            if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && !io.WantTextInput && ImGui::IsKeyPressed(ImGuiKey_Delete, false)) {
+                if (!sel.empty()) {
+                    historyFlush();
+                    for (auto it = sel.rbegin(); it != sel.rend(); ++it) if (*it >= 0 && *it < (int)t.ctrlEvents.size()) t.ctrlEvents.erase(t.ctrlEvents.begin() + *it);
+                    sel.clear(); historyFlush();
+                } else if (dotIdx >= 0 && t.automation.count(dotLane) && dotIdx < (int)t.automation[dotLane].size()) {
+                    historyFlush(); t.automation[dotLane].erase(t.automation[dotLane].begin() + dotIdx); dotIdx = -1; historyFlush();
+                }
+            }
+            dl->PopClipRect();
+            ImGui::EndChild();
+        }
+        ImGui::End();
+        if (!open) { k.editorOpen = false; sel.clear(); dotIdx = -1; dragMode = 0; dotDrag = false; }
+    }
+}
 #include "app.h"
 void sampleRecordTick() { samplerec::tick(); }

@@ -1,4 +1,5 @@
 #include "app_shared.h"
+#include "controller_track.h"
 #include "caw_audio_bus.h"
 #include <fstream>
 #include "caw_audio_in.h"
@@ -357,6 +358,22 @@ std::string scBootstrap(int outputChannels, int serverPort) {
         << "s.sendStatusMsg;\n"
         << "~cawgroups = IdentityDictionary.new; ~cawcancelled = IdentityDictionary.new; ~cawgeneration = 0;\n"
         << "~cawtrackbuses = IdentityDictionary.new;\n"
+        // PATTERN PLAYERS: a statement like Pbind(...).play is rewritten by CAW to ~cawpat.value(Pbind(...)). The pattern plays INSIDE the clip's
+        // group and out bus, and its player is remembered per clip instance, so clip end / transport stop / pause stop the pattern itself
+        // (freeing only the group would leave the EventStreamPlayer scheduling new notes forever).
+        << "~cawplayers = IdentityDictionary.new; ~cawcurid = -1;\n"
+        << "~cawstopplayers = { |id| var list = ~cawplayers.removeAt(id); if (list.notNil) { list.do { |p| try { p.stop } { |e| e.reportError } } } };\n"
+        << "~cawstopallplayers = { ~cawplayers.keys.asArray.do { |id| ~cawstopplayers.value(id) } };\n"
+        << "~cawpat = { |pat| var id = ~cawcurid, group = ~cawgroup, out = ~cawoutbus, ev, pl, list;\n"
+        << "    if (pat.isKindOf(Pattern) or: { pat.isKindOf(PatternProxy) }) {\n"
+        << "        ev = Event.default.copy;\n"
+        << "        if (group.notNil) { ev.put(\\group, group.nodeID) };\n"
+        << "        if (out.notNil) { ev.put(\\out, out) };\n"
+        << "        pl = pat.play(protoEvent: ev, quant: 0);\n"
+        << "    } { pl = pat.play };\n"
+        << "    if ((pl ? pat).respondsTo(\\stop)) { list = ~cawplayers[id]; if (list.isNil) { list = List.new; ~cawplayers.put(id, list) }; list.add(pl ? pat) };\n"
+        << "    pl\n"
+        << "};\n"
         << "~cawnullbus = 255;   // the play wrapper's own Out: nothing meters or mixes this bus, so code with explicit Out.ar does not double\n"
         << "OSCdef(\\cawStart, { |msg|\n"
         << "    var id = msg[1].asInteger, path = msg[2].asString, trackSlot = msg[7].asInteger, clipId = msg[8].asInteger;\n"
@@ -375,18 +392,22 @@ std::string scBootstrap(int outputChannels, int serverPort) {
         << "            ~cawp4 = p4; ~cawp5 = p5; ~cawnoteduration = duration;\n"
         << "            if (s.serverRunning.not) { ~cawforcerunning.value; \"CAW_SC_FORCED_RUNNING\".postln; };\n"
         << "            (\"CAW_SC_CLIP_BEGIN \" ++ id.asString ++ \" \" ++ clipId.asString).postln;\n"
+        << "            ~cawcurid = id;\n"
         << "            try { thisProcess.interpreter.executeFile(path); } { |error| (\"CAW_SC_CLIP_ERROR \" ++ id.asString ++ \" \" ++ error.asString).postln; error.reportError; };\n"
         << "            (\"CAW_SC_CLIP_END \" ++ id.asString).postln;\n"
-        << "            SystemClock.sched(duration, { group.free; ~cawgroups.removeAt(id); ~cawcancelled.removeAt(id); nil; });\n"
+        << "            SystemClock.sched(duration, { ~cawstopplayers.value(id); ~cawfadefree.value(group); ~cawgroups.removeAt(id); ~cawcancelled.removeAt(id); nil; });\n"
         << "        };\n"
         << "        nil;\n"
         << "    });\n"
         << "}, '/caw/start');\n"
+        // 30 ms fade-out on clip end / stop: gate-0 releases every {}.play synth (and SynthDefs with a gate) over
+        // fadeTime, so ordinary outputs and bus sends fade together; the group is freed once the fade is over.
+        << "~cawfadefree = { |group| if (group.notNil) { group.set(\\fadeTime, 0.03, \\gate, 0); SystemClock.sched(0.06, { group.free; nil; }); }; };\n"
         << "OSCdef(\\cawStop, { |msg|\n"
         << "    var id = msg[1].asInteger, group = ~cawgroups[msg[1].asInteger];\n"
-        << "    ~cawcancelled[id] = true; if (group.notNil) { group.free; ~cawgroups.removeAt(id); };\n"
+        << "    ~cawcancelled[id] = true; ~cawstopplayers.value(id); if (group.notNil) { ~cawfadefree.value(group); ~cawgroups.removeAt(id); };\n"
         << "}, '/caw/stop');\n"
-        << "OSCdef(\\cawStopAll, { |msg| ~cawgeneration = ~cawgeneration + 1; ~cawgroups.values.do { |group| group.free; }; ~cawgroups.clear; ~cawcancelled.clear; }, '/caw/stopAll');\n"
+        << "OSCdef(\\cawStopAll, { |msg| ~cawgeneration = ~cawgeneration + 1; ~cawstopallplayers.value; ~cawgroups.values.do { |group| ~cawfadefree.value(group); }; ~cawgroups.clear; ~cawcancelled.clear; }, '/caw/stopAll');\n"
         << "OSCdef(\\cawResume, { |msg| s.sendStatusMsg; ~cawforcerunning.value; \"CAW_SC_READY\".postln; }, '/caw/resume');\n"
         << "~cawr = IdentityDictionary.new;   // CAW hub (caws/cawr): SC clips read ~cawr[\\name]\n"
         // ENGINE MIDI (engine_midi.h): ~cawmidi is a MIDIOut-like object - Pbind(\\type, \\midi, \\midiout, ~cawmidi)
@@ -430,8 +451,12 @@ std::string scBootstrap(int outputChannels, int serverPort) {
         << "~cawbus = { |name| var key = ~cawkey.(name), bus = ~cawbuses[key]; if (bus.isNil) { bus = Bus.control(s, 1); bus.value = ~cawr[key] ? 0; ~cawbuses[key] = bus; }; bus; };   // cawbus: a live control bus for a lane, read it with In.kr(bus.index, 1)\n"
         << "OSCdef(\\cawHub, { |msg| var key = msg[1].asSymbol, value = msg[2], bus = ~cawbuses[key]; ~cawr[key] = value; if (bus.notNil) { bus.value = value; }; }, '/caw/hub');\n"
         << "~cawget = { |name| if (UGen.buildSynthDef.notNil) { In.kr(~cawbus.(name).index, 1) } { ~cawr[~cawkey.(name)] ? 0 } };   // cawget: inside a synth it is a live k-rate control signal on the lane bus (like Csound cawget); outside it reads the lane value once\n"
+        // ~cawr[\\name] in a clip (CAW rewrites it to ~cawrget.(\\name)): the value another track / clip / controller sent into the hub. Inside a synth it is a LIVE
+        // k-rate signal on the hub bus (like Csound's cawr) - a plain dictionary read there would freeze the number when the synth is built. Outside a
+        // synth (Pbind, Routine) it reads the current value. ~cawget stays for the lanes of the clip's OWN track (per-track key).
+        << "~cawrget = { |name| var key = name.asSymbol, bus; if (UGen.buildSynthDef.notNil) { bus = ~cawbuses[key]; if (bus.isNil) { bus = Bus.control(s, 1); bus.value = ~cawr[key] ? 0; ~cawbuses[key] = bus; }; In.kr(bus.index, 1) } { ~cawr[key] ? 0 } };\n"
         << "OSCdef(\\cawQuit, { |msg|\n"
-        << "    ~cawgeneration = ~cawgeneration + 1; ~cawgroups.values.do { |group| group.free; }; ~cawgroups.clear; ~cawcancelled.clear;\n"
+        << "    ~cawgeneration = ~cawgeneration + 1; ~cawstopallplayers.value; ~cawgroups.values.do { |group| ~cawfadefree.value(group); }; ~cawgroups.clear; ~cawcancelled.clear;\n"
         << "    ~cawtrackbuses.clear;\n"
         << "    SystemClock.sched(0.05, { 0.exit; nil; });\n"
         << "}, '/caw/quit');\n"
@@ -553,6 +578,94 @@ int newScInstanceId() {
     return g_scNextInstanceId++;
 }
 #include "app.h"
+// ---- SuperCollider pattern players -------------------------------------------------------------
+// A top-level statement "<expr>.play" (Pbind / Pdef / Pseq ... - no arguments) becomes
+// "~cawpat.value(<expr>)" so the pattern plays in the clip's group and its player is stopped with the clip.
+// "x = <expr>.play" keeps the assignment: "x = ~cawpat.value(<expr>)". Statements inside one outer ( ... )
+// block are handled too. A function ({ ... }.play) is left alone - it has its own target: rewrite.
+namespace {
+size_t scSkipLit(const std::string& s, size_t i, size_t e) {   // end of the string / symbol / comment / char literal starting at i; i if none
+    const char c = s[i];
+    if (c == '/' && i + 1 < e && s[i + 1] == '/') { while (i < e && s[i] != '\n') ++i; return i; }
+    if (c == '/' && i + 1 < e && s[i + 1] == '*') { size_t k = s.find("*/", i + 2); return (k == std::string::npos || k + 2 > e) ? e : k + 2; }
+    if (c == '"' || c == '\'') { size_t k = i + 1; while (k < e && s[k] != c) { if (s[k] == '\\') ++k; ++k; } return std::min(e, k + 1); }
+    if (c == '$') return std::min(e, i + 2);
+    if (c == '\\') return std::min(e, i + 2);
+    return i;
+}
+size_t scMatchClose(const std::string& s, size_t open, size_t e) {   // index of the bracket closing s[open], or npos
+    int depth = 0;
+    for (size_t i = open; i < e; ++i) {
+        const size_t j = scSkipLit(s, i, e);
+        if (j != i) { i = j - 1; continue; }
+        if (s[i] == '(' || s[i] == '[' || s[i] == '{') ++depth;
+        else if (s[i] == ')' || s[i] == ']' || s[i] == '}') { if (--depth == 0) return i; }
+    }
+    return std::string::npos;
+}
+std::string scWrapPlays(const std::string& s, size_t b, size_t e) {
+    std::string out;
+    size_t prev = b, i = b, stmtStart = b;
+    int depth = 0;
+    auto flush = [&](size_t sb, size_t se) {   // statement [sb, se) without its ';'
+        size_t a = sb;
+        for (;;) {   // skip leading whitespace and comments
+            while (a < se && std::isspace((unsigned char)s[a])) ++a;
+            if (a < se && s[a] == '/' && a + 1 < se && (s[a + 1] == '/' || s[a + 1] == '*')) { a = scSkipLit(s, a, se); continue; }
+            break;
+        }
+        size_t z = se;
+        while (z > a && std::isspace((unsigned char)s[z - 1])) --z;
+        out.append(s, prev, a - prev); prev = a;
+        if (a >= z || s[a] == '{') return;
+        std::string tail = s.substr(a, z - a);
+        size_t coreEnd = std::string::npos;
+        if (tail.size() >= 5 && tail.compare(tail.size() - 5, 5, ".play") == 0) coreEnd = z - 5;
+        else if (tail.size() >= 7 && tail.compare(tail.size() - 7, 7, ".play()") == 0) coreEnd = z - 7;
+        if (coreEnd != std::string::npos) {
+            // optional "var x =" / "x =" in front: wrap only the right-hand side
+            size_t rhs = a, d = 0;
+            for (size_t k = a; k < coreEnd; ++k) {
+                const size_t j = scSkipLit(s, k, coreEnd);
+                if (j != k) { k = j - 1; continue; }
+                const char c = s[k];
+                if (c == '(' || c == '[' || c == '{') ++d;
+                else if (c == ')' || c == ']' || c == '}') { if (d) --d; }
+                else if (c == '=' && d == 0 && (k + 1 >= coreEnd || s[k + 1] != '=') && (k == a || std::string("=!<>").find(s[k - 1]) == std::string::npos)) { rhs = k + 1; break; }
+            }
+            while (rhs < coreEnd && std::isspace((unsigned char)s[rhs])) ++rhs;
+            if (rhs < coreEnd) {
+                out.append(s, a, rhs - a);
+                out += "~cawpat.value(" + s.substr(rhs, coreEnd - rhs) + ")";
+                prev = z;
+                return;
+            }
+        }
+        if (s[a] == '(') {   // one ( ... ) block: look inside it
+            const size_t close = scMatchClose(s, a, z);
+            if (close == z - 1) {
+                out.append(s, a, 1);
+                out += scWrapPlays(s, a + 1, close);
+                out.append(s, close, 1);
+                prev = z;
+            }
+        }
+    };
+    for (; i < e; ++i) {
+        const size_t j = scSkipLit(s, i, e);
+        if (j != i) { i = j - 1; continue; }
+        const char c = s[i];
+        if (c == '(' || c == '[' || c == '{') ++depth;
+        else if (c == ')' || c == ']' || c == '}') { if (depth) --depth; }
+        else if (c == ';' && depth == 0) { flush(stmtStart, i); stmtStart = i + 1; }
+    }
+    flush(stmtStart, e);
+    out.append(s, prev, e - prev);
+    return out;
+}
+}  // namespace
+std::string scWrapPatternPlays(const std::string& code) { return scWrapPlays(code, 0, code.size()); }
+#include "app.h"
 bool sendScClip(const Clip& clip, double delay, double duration, double p4, double p5, int trackSlot, const std::string& codeOverride )
 {
     if (!g_scReady || !g_scEngine.running()) return false;
@@ -560,6 +673,11 @@ bool sendScClip(const Clip& clip, double delay, double duration, double p4, doub
     // The timeline launches from the code SNAPSHOT taken when the transport started (and updated
     // only by Run): code the user is typing right now must not reach a (re)launch on its own.
     std::string routedCode = codeOverride.empty() ? clip.code : codeOverride;
+    routedCode = scWrapPatternPlays(routedCode);   // Pbind(...).play -> plays in the clip's group, stopped with the clip
+    {   // ~cawr[\name] / ~cawr["name"] / ~cawr.at(\name) (a READ) -> ~cawrget.(\name): live inside a synth. An assignment (~cawr[\x] = v) is left alone.
+        static const std::regex hubRead(R"re(~cawr\s*(?:\[\s*(\\[A-Za-z0-9_]+|"[^"]*"|'[^']*')\s*\]|\.at\(\s*(\\[A-Za-z0-9_]+|"[^"]*"|'[^']*')\s*\))(?!\s*=[^=]))re");
+        routedCode = std::regex_replace(routedCode, hubRead, "~cawrget.($1$2)");
+    }
     static const std::regex playTarget(R"re(\.play\s*\(\s*target\s*:\s*~caw[Gg]roup)re");
     static const std::regex numericOut(R"re(\bOut\.ar\(\s*(\d+)\s*,)re");
     static const std::regex hasOut(R"re(\bOut\.ar\s*\(|~cawbsend\s*\.)re");   // ~cawbsend writes its own Out.ar (an audio bus send counts as an explicit out)
@@ -1072,6 +1190,20 @@ std::vector<std::string> collectCawHubNames() {
             for (std::sregex_iterator it(c.code.begin(), c.code.end(), recvRe), end; it != end; ++it)
                 names.insert((*it)[1].str());
         }
+    for (const Track& ct : g_proj.tracks) {   // a controller track's CC / bend / aftertouch lanes sent to an engine (SND window): the hub channel is "<lane>_<ControllerTrackName>"
+        if (ct.kind != 8) continue;
+        bool anyEngineCcRoute = false;
+        for (const Track::CtrlRoute& r : ct.ctrlRoutes) {
+            if (!r.on || r.kind != 1 || r.name.empty()) continue;
+            for (const Track& tr : g_proj.tracks) {
+                if (tr.id == ct.id || (tr.kind != 0 && tr.kind != 5 && tr.kind != 6 && tr.kind != 7)) continue;
+                const bool hit = r.mode == 0 ? tr.name == r.name : [&] { for (const Clip& c : tr.clips) if (c.name == r.name) return true; return false; }();
+                if (hit) { anyEngineCcRoute = true; break; }
+            }
+            if (anyEngineCcRoute) break;
+        }
+        if (anyEngineCcRoute) for (const std::string& lane : controllerParamLanes(ct)) names.insert(controllerHubLaneName(ct.name, lane));
+    }
     return {names.begin(), names.end()};
 }
 #include "app.h"
@@ -1622,6 +1754,29 @@ std::vector<VstSoloNote> buildVstSoloNotes() {
                 sn.velocity = std::min(127, std::max(1, n.velocity));
                 sn.trackId = targetTrackId;
                 if (targetTrackId >= 0) out.push_back(sn);
+            }
+        }
+    }
+    // Controller tracks (kind 8): a NOTE-kind "snd" route targeting a VSTi / VSTe plays through the
+    // EXACT same mechanism a MIDI clip assigned to that track already uses above - a direct
+    // scheduled note - instead of a live MIDI message (routedMidi skips VST note dispatch once any
+    // route is configured, so this is the only path a controller's notes reach a VST track by).
+    for (const Track& ct : g_proj.tracks) {
+        if (ct.kind != 8 || ct.ctrlRoutes.empty() || ct.muted || (anySolo && !ct.solo)) continue;
+        for (const ctrl::NoteTarget& nt : ctrl::noteTargets(g_proj, ct)) {
+            if (nt.targetKind != 3 && nt.targetKind != 4) continue;
+            const Track* vt = nullptr;
+            for (const Track& tr : g_proj.tracks) if (tr.id == nt.targetTrackId) { vt = &tr; break; }
+            if (!vt || vt->muted || (anySolo && !vt->solo) || trackFrozen(*vt)) continue;
+            for (const Track::CtrlEvent& e : ct.ctrlEvents) {
+                if (e.type != 0x90) continue;
+                VstSoloNote sn;
+                sn.start = e.t;
+                sn.dur = std::max(0.005, (double)e.dur);
+                sn.pitch = std::min(127, std::max(0, e.a));
+                sn.velocity = std::min(127, std::max(1, e.b));
+                sn.trackId = nt.targetTrackId;
+                out.push_back(sn);
             }
         }
     }
@@ -2868,9 +3023,7 @@ void audioKillClipVoices(int clipId) { cawaudio::engine().killClip(clipId); g_au
 #include "app.h"
 void masterChainRender(float* buffer, unsigned long frames, int channels) noexcept {
     if (!buffer || frames == 0 || channels <= 0) return;
-    // Master FX is a VST feature: it only processes while the VST engine runs (CAW: VST checked + DSP on).
-    // Unchecked or not started: the master mix passes through untouched.
-    if (g_vstEngineOn) masterfx::rack().render(buffer, (int)frames, channels);   // try-locks internally: skips the block if the UI holds the rack
+    masterfx::rack().render(buffer, (int)frames, channels);   // always on the final mix, VST engine or not   // try-locks internally: skips the block if the UI holds the rack
     const float gain = g_proj.cs.masterGain;
     if (gain != 1.f) {
         const size_t n = (size_t)frames * (size_t)channels;
@@ -3054,10 +3207,33 @@ void scheduleAudioTimeline(double from, bool restart) {
     const double lookahead = engineOutputLatency() + 0.06;
     for (size_t ti = 0; ti < g_proj.tracks.size() && sampleDsp; ++ti) {
         const Track& t = g_proj.tracks[ti];
-        if (t.kind != 7 || trackHiddenByFolder(t) || t.midiClips.empty()) continue;
+        if (t.kind != 7 || trackHiddenByFolder(t)) continue;
+        // "snd" NOTE routes of a controller track can ALSO trigger one of this track's sample clips
+        // directly - merged into the SAME MIDI-clip note-trigger loop below (as a synthetic
+        // MidiClip, start = 0: ctrlEvents are already absolute timeline seconds), the exact
+        // mechanism a MIDI clip assigned to this clip already uses.
+        std::vector<MidiClip> sampleMidiMerged = t.midiClips;
+        for (const Track& ct : g_proj.tracks) {
+            if (ct.kind != 8 || ct.ctrlRoutes.empty() || ct.muted || (anySolo && !ct.solo)) continue;
+            for (const ctrl::NoteTarget& nt : ctrl::noteTargets(g_proj, ct)) {
+                if (nt.targetKind != 7 || nt.targetClipId == 0) continue;
+                bool belongs = false;
+                for (const Clip& c : t.clips) if (c.id == nt.targetClipId) { belongs = true; break; }
+                if (!belongs) continue;
+                MidiClip synth; synth.id = -1; synth.clipId = nt.targetClipId; synth.start = 0.0; synth.dur = 1e9; synth.muted = false;
+                for (const Track::CtrlEvent& e : ct.ctrlEvents) {
+                    if (e.type != 0x90) continue;
+                    MidiNote n; n.start = e.t; n.dur = std::max(0.005, (double)e.dur);
+                    n.pitch = std::min(127, std::max(0, e.a)); n.velocity = std::min(127, std::max(1, e.b));
+                    synth.notes.push_back(n);
+                }
+                if (!synth.notes.empty()) sampleMidiMerged.push_back(std::move(synth));
+            }
+        }
+        if (sampleMidiMerged.empty()) continue;
         const bool audible = !t.muted && !(anySolo && !t.solo) && !trackFrozen(t);
         if (!audible) continue;
-        for (const MidiClip& mc : t.midiClips) {
+        for (const MidiClip& mc : sampleMidiMerged) {
             if (mc.muted) continue;
             const Clip* target = findClip(mc.clipId);
             if (!target || target->muted || target->audioFile.empty() || target->audioSegs.empty()) continue;
@@ -3188,6 +3364,23 @@ void pushEngineTrackGains(double time, bool force) {
     if (force) lastCs.clear();   // a (re)start: the engine may be a new Csound instance
     if (g_liveCsound && g_useCsoundApi && csVol != lastCs) { g_apiProc.setControlChannels(csVol); lastCs = csVol; }
     if (!g_liveCsound) lastCs.clear();
+    // CAW hub names (caws/cawr): registered once at Csound's own start, from the clip code at that
+    // moment - a "snd" CC route added, or its parameter number changed, AFTER that point was never
+    // picked up (the hub value was sent, but Csound never looked up a channel for its name), so the
+    // controller's automation silently never reached Csound. Re-collected and re-pushed a few times a
+    // second (it regex-scans every clip, so not every frame) - fixes that without needing a restart.
+    static std::vector<std::string> lastHubNames;
+    static std::chrono::steady_clock::time_point lastHubNamesCheck;
+    if (force) { lastHubNames.clear(); lastHubNamesCheck = std::chrono::steady_clock::time_point(); }
+    if (g_liveCsound && g_useCsoundApi) {
+        const auto now = std::chrono::steady_clock::now();
+        if (lastHubNamesCheck == std::chrono::steady_clock::time_point() || now - lastHubNamesCheck >= std::chrono::milliseconds(300)) {
+            lastHubNamesCheck = now;
+            std::vector<std::string> names = collectCawHubNames();
+            if (names != lastHubNames) { g_apiProc.setHubNames(names); lastHubNames = names; }
+        }
+    }
+    if (!g_liveCsound) lastHubNames.clear();
 }
 void tickTimeline(float dt) {
     if (g_drag == Drag::Playhead) { g_resync = 1; return; }  // wait until the playhead is released
@@ -4075,12 +4268,12 @@ const TextEditor::LanguageDefinition& csoundLanguage() {
     lang.mIdentifiers.clear();
     for (const char* keyword : {"instr", "endin", "opcode", "endop", "if", "then", "elseif", "else", "endif", "ithen", "kthen",
                                 "while", "until", "do", "od", "goto", "igoto", "kgoto", "tigoto", "rigoto", "cggoto", "cigoto", "ckgoto",
-                                "cngoto", "cnkgoto", "timout", "reinit", "rireturn", "return", "this", "caw", "cawget"})
+                                "cngoto", "cnkgoto", "timout", "reinit", "rireturn", "return", "this", "caw", "cawget", "cawr", "caws"})
         lang.mKeywords.insert(keyword);
     TextEditor::Identifier known;
     known.mDeclaration = "Csound opcode";
     for (const char* op : kCsoundOpcodes) lang.mIdentifiers.insert(std::make_pair(std::string(op), known));
-    for (const char* op : {"cawMath", "cawRun", "dawrun", "cawset", "cawfile"}) lang.mIdentifiers.insert(std::make_pair(std::string(op), known));
+    for (const char* op : {"cawMath", "cawRun", "dawrun", "cawset", "cawfile", "cawr", "caws"}) lang.mIdentifiers.insert(std::make_pair(std::string(op), known));
     for (const std::string& op : g_extraOpcodes) lang.mIdentifiers.insert(std::make_pair(op, known));
     // first in the list = wins over the generic identifier rule
     lang.mTokenRegexStrings.insert(lang.mTokenRegexStrings.begin(), {"p[0-9]+\\b", TextEditor::PaletteIndex::PreprocIdentifier});
@@ -4699,7 +4892,27 @@ bool freezeTrackBegin(int trackIdx) {
                 spec.delay = (long long)std::llround(std::max(0.0, c.start - renderT0) * (double)g_freeze.rate);
                 clipVoices.push_back(std::move(spec));
             }
-            for (const MidiClip& mc : t.midiClips) {
+            // "snd" Notes: a controller track can ALSO trigger one of this track's sample clips
+            // directly (merged the same way the realtime path does, as a synthetic MidiClip).
+            std::vector<MidiClip> freezeMidiMerged = t.midiClips;
+            for (const Track& ct : g_proj.tracks) {
+                if (ct.kind != 8 || ct.ctrlRoutes.empty() || ct.muted) continue;
+                for (const ctrl::NoteTarget& nt : ctrl::noteTargets(g_proj, ct)) {
+                    if (nt.targetKind != 7 || nt.targetClipId == 0) continue;
+                    bool belongs = false;
+                    for (const Clip& c : t.clips) if (c.id == nt.targetClipId) { belongs = true; break; }
+                    if (!belongs) continue;
+                    MidiClip synth; synth.id = -1; synth.clipId = nt.targetClipId; synth.start = 0.0; synth.dur = 1e9; synth.muted = false;
+                    for (const Track::CtrlEvent& e : ct.ctrlEvents) {
+                        if (e.type != 0x90) continue;
+                        MidiNote n; n.start = e.t; n.dur = std::max(0.005, (double)e.dur);
+                        n.pitch = std::min(127, std::max(0, e.a)); n.velocity = std::min(127, std::max(1, e.b));
+                        synth.notes.push_back(n);
+                    }
+                    if (!synth.notes.empty()) freezeMidiMerged.push_back(std::move(synth));
+                }
+            }
+            for (const MidiClip& mc : freezeMidiMerged) {
                 if (mc.muted) continue;
                 const Clip* target = findClip(mc.clipId);
                 if (!target || target->muted || target->audioFile.empty() || target->audioSegs.empty()) continue;

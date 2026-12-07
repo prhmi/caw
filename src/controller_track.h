@@ -21,6 +21,7 @@
 #include <map>
 #include <string>
 #include <vector>
+#include "model.h"
 
 namespace ctrl {
 
@@ -159,6 +160,57 @@ inline bool laneIsCaw(const std::string& name, std::string& track, int& slot) {
     if (c == std::string::npos) return false;
     track = name.substr(4, c - 4); slot = std::atoi(name.c_str() + c + 2) - 1;
     return slot >= 0 && slot < 8 && !track.empty();
+}
+
+// ---------------------------------------------------------------- "snd" NOTE destinations, resolved
+// A controller track's NOTE-kind routes (Track::CtrlRoute, kind 0), resolved to concrete targets -
+// shared by every engine so each can inject these notes through the EXACT mechanism a real MIDI
+// clip assigned to that same clip already uses there (a Csound score event, a Pure Data plan note,
+// a VSTi/VSTe direct-scheduled note, a sample-track note voice), instead of a live MIDI message.
+// targetClipId is 0 only for a VST track (which has no clip-scoped note mechanism to match) or a
+// Csound/Pure Data "track" mode route whose target track happens to have no clips at all.
+struct NoteTarget { int targetTrackId = 0; int targetClipId = 0; int targetKind = 0; };
+
+// The "track" mode (CtrlRoute::mode == 0) heuristic for Csound / Pure Data / the sample engine - all
+// three are clip-scoped, like Csound/PD's own cawget and the sample engine's MIDI-lane note trigger.
+// The SAME rule the massign-based routing originally used for Csound: the first clip whose code
+// reads MIDI input, else the track's first clip. One clip per track keeps this a
+// one-instrument-per-track shortcut, exactly like picking a specific clip by name (mode 1) does for
+// a track with several clips.
+inline int firstMidiReadingClipId(const Track& t) {
+    if (t.clips.empty()) return 0;
+    static const char* needles[] = {"notnum", "veloc", "cpsmidi", "massign", "midiin", "ctrl7", "notein"};
+    for (const Clip& c : t.clips)
+        for (const char* n : needles)
+            if (c.code.find(n) != std::string::npos) return c.id;
+    return t.clips.front().id;
+}
+
+inline std::vector<NoteTarget> noteTargets(const Project& p, const Track& ct) {
+    std::vector<NoteTarget> out;
+    for (const Track::CtrlRoute& r : ct.ctrlRoutes) {
+        if (!r.on || r.kind != 0 || r.name.empty()) continue;
+        for (const Track& tr : p.tracks) {
+            if (tr.id == ct.id) continue;
+            const bool isVst = tr.kind == 3 || tr.kind == 4;
+            const bool isClipScoped = tr.kind == 0 || tr.kind == 6 || tr.kind == 7;   // Csound / Pure Data / sample
+            const bool isEngine = isClipScoped || tr.kind == 5;                       // + SuperCollider (track-scoped only)
+            if (!isVst && !isEngine) continue;
+            bool hit = false; int clipId = 0;
+            if (r.mode == 0) {
+                if (tr.name != r.name) continue;
+                hit = true;
+                if (isClipScoped) clipId = firstMidiReadingClipId(tr);
+            } else {
+                for (const Clip& c : tr.clips) if (c.name == r.name) { hit = true; clipId = c.id; break; }
+            }
+            if (!hit) continue;
+            bool dup = false;
+            for (const NoteTarget& o : out) if (o.targetTrackId == tr.id && o.targetClipId == clipId) dup = true;
+            if (!dup) out.push_back({tr.id, clipId, tr.kind});
+        }
+    }
+    return out;
 }
 
 }  // namespace ctrl

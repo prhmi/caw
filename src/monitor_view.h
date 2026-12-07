@@ -30,21 +30,6 @@ inline float sample(const float* samples, int n, float position, bool cubic) {
     return std::max(std::min(b, c), std::min(std::max(b, c), v));
 }
 
-inline float triggerStart(const float* left, const float* right, int n) {
-    if (!left || !right || n < 4) return 0.f;
-    // Search only the first quarter. The displayed frame never wraps the buffer
-    // or joins samples from different times.
-    const int end = std::max(1, n / 4);
-    for (int source = 0; source < 3; ++source) {
-        for (int i = 0; i < end && i + 1 < n; ++i) {
-            const float a = source == 0 ? 0.5f * (left[i] + right[i]) : source == 1 ? left[i] : right[i];
-            const float b = source == 0 ? 0.5f * (left[i + 1] + right[i + 1]) : source == 1 ? left[i + 1] : right[i + 1];
-            if (a <= 0.f && b > 0.f && b - a > 1e-6f)
-                return (float)i + (-a / (b - a));
-        }
-    }
-    return 0.f;
-}
 
 struct ScopeWindow { float start = 0.f; int samples = 2; bool triggered = false; };
 // Find the first positive zero crossing inside a recent search region, leaving

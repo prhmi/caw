@@ -33,7 +33,7 @@ bool readString(std::istream& in, std::string& value) {
 namespace {
 void writeProject(std::ostream& out, const Project& p) {
     const CsoundSettings& s = p.cs;
-    out << "CAW_PROJECT 69\n"   // 61: EXPORTRANGE1 (the version constant was missed when the field was added - fixed)
+    out << "CAW_PROJECT 73\n"   // 61: EXPORTRANGE1 (the version constant was missed when the field was added - fixed); 73: CKIND1
         << s.sr << ' ' << s.ksmps << ' ' << s.nchnls << ' ' << s.nchnlsIn << ' '
         << std::setprecision(17) << s.zdbfs << ' ' << s.a4 << ' ' << s.bufSW << ' ' << s.bufHW << ' '
         << s.outDev << ' ' << s.inDev << ' ' << s.renderFormat << ' ' << s.tail << ' '
@@ -390,6 +390,33 @@ void writeProject(std::ostream& out, const Project& p) {
         for (const Track::CtrlEvent& e : t.ctrlEvents)
             out << std::setprecision(17) << e.t << ' ' << e.type << ' ' << e.ch << ' ' << e.a << ' ' << e.b << ' ' << e.dur << '\n';
     }
+    // version 70: controller track takes (recorded MIDI clips): start dur name-length name
+    out << "CTAKE1\n";
+    for (const Track& t : p.tracks) {
+        out << t.ctrlTakes.size() << '\n';
+        for (const Track::CtrlTake& k : t.ctrlTakes)
+            out << std::setprecision(17) << k.start << ' ' << k.dur << ' ' << k.name.size() << ' ' << k.name << '\n';
+    }
+    // version 71: controller track sends (SND window): on mode ccAs name-length name
+    out << "CSND1\n";
+    for (const Track& t : p.tracks) {
+        out << t.ctrlRoutes.size() << '\n';
+        for (const Track::CtrlRoute& r : t.ctrlRoutes)
+            out << (r.on ? 1 : 0) << ' ' << r.mode << ' ' << r.ccAs << ' ' << r.name.size() << ' ' << r.name << '\n';
+    }
+    // version 72: controller track CC lane -> parameter number (cc1 -> p4): count, then  value name-length name
+    out << "CMAP1\n";
+    for (const Track& t : p.tracks) {
+        out << t.ctrlParamOf.size() << '\n';
+        for (const auto& kv : t.ctrlParamOf) out << kv.second << ' ' << kv.first.size() << ' ' << kv.first << '\n';
+    }
+    // version 73: each CSND1 route's kind (0 = notes, 1 = CC / automation) - notes and CC became two
+    // separate destination lists; one value per route, same count and order as CSND1 above.
+    out << "CKIND1\n";
+    for (const Track& t : p.tracks) {
+        out << t.ctrlRoutes.size() << '\n';
+        for (const Track::CtrlRoute& r : t.ctrlRoutes) out << r.kind << '\n';
+    }
 }
 
 bool readMidiNote(std::istream& in, MidiNote& note) {
@@ -479,7 +506,7 @@ bool readProject(std::istream& in, Project& project, std::string& error) {
     Project candidate;
     std::string magic;
     int version = 0;
-    if (!(in >> magic >> version) || magic != "CAW_PROJECT" || (version < 1 || version > 69)) {
+    if (!(in >> magic >> version) || magic != "CAW_PROJECT" || (version < 1 || version > 73)) {
         error = "This is not a supported CAW project file.";
         return false;
     }
@@ -1442,6 +1469,82 @@ bool readProject(std::istream& in, Project& project, std::string& error) {
             track.ctrlEvents.resize(n);
             for (Track::CtrlEvent& e : track.ctrlEvents)
                 if (!(in >> e.t >> e.type >> e.ch >> e.a >> e.b >> e.dur) || !std::isfinite(e.t) || !std::isfinite(e.dur)) { error = "A controller event is invalid."; return false; }
+        }
+    }
+    if (version >= 70) {
+        std::string marker;
+        if (!(in >> marker) || marker != "CTAKE1") { error = "The controller take block is invalid."; return false; }
+        for (Track& track : candidate.tracks) {
+            size_t n = 0;
+            if (!(in >> n) || n > 100000) { error = "A controller take list is invalid."; return false; }
+            track.ctrlTakes.resize(n);
+            for (Track::CtrlTake& k : track.ctrlTakes) {
+                size_t len = 0;
+                if (!(in >> k.start >> k.dur >> len) || len > 4096 || !std::isfinite(k.start) || !std::isfinite(k.dur)) { error = "A controller take is invalid."; return false; }
+                in.get();   // the space before the name
+                k.name.assign(len, ' ');
+                if (len && !in.read(&k.name[0], (std::streamsize)len)) { error = "A controller take name is invalid."; return false; }
+            }
+        }
+    }
+    if (version >= 71) {
+        std::string marker;
+        if (!(in >> marker) || marker != "CSND1") { error = "The controller sends block is invalid."; return false; }
+        for (Track& track : candidate.tracks) {
+            size_t n = 0;
+            if (!(in >> n) || n > 64) { error = "A controller send list is invalid."; return false; }
+            track.ctrlRoutes.resize(n);
+            for (Track::CtrlRoute& r : track.ctrlRoutes) {
+                int on = 1; size_t len = 0;
+                if (!(in >> on >> r.mode >> r.ccAs >> len) || len > 512) { error = "A controller send is invalid."; return false; }
+                r.on = on != 0; r.mode = r.mode == 1 ? 1 : 0; r.ccAs = r.ccAs == 1 ? 1 : 0;
+                in.get();   // the space before the name
+                r.name.assign(len, ' ');
+                if (len && !in.read(&r.name[0], (std::streamsize)len)) { error = "A controller send name is invalid."; return false; }
+            }
+        }
+    }
+    if (version >= 72) {
+        std::string marker;
+        if (!(in >> marker) || marker != "CMAP1") { error = "The controller parameter block is invalid."; return false; }
+        for (Track& track : candidate.tracks) {
+            size_t n = 0;
+            if (!(in >> n) || n > 4096) { error = "A controller parameter list is invalid."; return false; }
+            for (size_t i = 0; i < n; ++i) {
+                int value = 0; size_t len = 0;
+                if (!(in >> value >> len) || len > 512) { error = "A controller parameter is invalid."; return false; }
+                in.get();
+                std::string name(len, ' ');
+                if (len && !in.read(&name[0], (std::streamsize)len)) { error = "A controller parameter name is invalid."; return false; }
+                track.ctrlParamOf[name] = std::min(64, std::max(0, value));
+            }
+        }
+    }
+    if (version >= 73) {
+        std::string marker;
+        if (!(in >> marker) || marker != "CKIND1") { error = "The controller send-kind block is invalid."; return false; }
+        for (Track& track : candidate.tracks) {
+            size_t n = 0;
+            if (!(in >> n) || n != track.ctrlRoutes.size()) { error = "A controller send-kind list does not match its sends."; return false; }
+            for (Track::CtrlRoute& r : track.ctrlRoutes) {
+                int kind = 0;
+                if (!(in >> kind)) { error = "A controller send kind is invalid."; return false; }
+                r.kind = kind == 1 ? 1 : 0;
+            }
+        }
+    } else {
+        // A project saved before version 73 has one undivided send list per controller track: each
+        // route served BOTH its notes and its CC / automation lanes at once (there was no kind to
+        // tell them apart). Splitting the struct's default kind=0 onto every old route would silently
+        // turn every one of them into a NOTES-only destination, breaking CC / automation routing for
+        // every project saved before today with no error or warning. Preserve the old combined
+        // behaviour instead: duplicate each loaded route into its own CC (kind 1) counterpart, so an
+        // old route keeps doing exactly what it always did until the user edits it in the SND window.
+        for (Track& track : candidate.tracks) {
+            std::vector<Track::CtrlRoute> ccCopies;
+            for (const Track::CtrlRoute& r : track.ctrlRoutes) { Track::CtrlRoute c = r; c.kind = 1; ccCopies.push_back(c); }
+            for (Track::CtrlRoute& r : track.ctrlRoutes) r.kind = 0;
+            for (Track::CtrlRoute& c : ccCopies) track.ctrlRoutes.push_back(c);
         }
     }
     for (Track& track : candidate.tracks)   // older projects: Out stereo -> 2 channels, Out source -> 4 (change it in the panel)

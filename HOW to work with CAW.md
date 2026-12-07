@@ -277,6 +277,32 @@ Tools only touch the content lines (the `#` lines stay) unless **whole text** is
   - **CAW automation (P1..P8):** each VSTi / VSTe parameter is listed with a **+**; the lane moves that picked parameter directly.
   - **MIDI channel** of the track's lanes, **Import / Export**, **Clear events**.
 - **R:** arm the track and press Play. The MIDI input and the virtual controller are recorded: notes with their length, CCs into lanes, ASCII keys as events.
+- **SND:** opens **Sends**, where this track's notes and its CC / automation lanes go - two separate
+  lists, so a destination can get the notes without the CC lanes, or the other way round. Each list
+  targets a **track** (every clip of it) or a **clip** by name, like a VSTe's audio inputs.
+  - **Notes** reach a VSTi / VSTe, Csound or Pure Data target the EXACT way a MIDI clip assigned to
+    that same clip already does - a direct scheduled note, not a live MIDI message - so no `massign`
+    line or MIDI channel setup is needed on the Csound side. A sample track target is triggered the
+    same way its own MIDI lane triggers it. SuperCollider has no such per-clip mechanism, so it still
+    receives these notes live, through `~cawmidiin`.
+  - **CC lanes** reach a VST target as either MIDI CC or the plugin's own parameters P1..P8 (the
+    **+** button next to a VST destination picks which). For **Parameters**, a **PARAMETER MAP**
+    section appears below the sends, listing this track's own lanes with a dropdown per lane
+    showing the target VST's actual **Learn-mapped** parameter names (the same 8 slots its own
+    Parameters window fills with Learn or a pick) - so `cc1` can drive "Cutoff" and `cc2` can drive
+    "Resonance" by name, not by guessing which lane order lines up with which slot. "use lane
+    order" keeps the old default (the lane's own position among this track's lanes picks P1, P2 ...).
+  - **CC lanes to an engine target (Csound / Pure Data / SuperCollider) are NOT written into the
+    clip for you.** The destination clip reads a lane with the exact same `cawr` hub read any clip
+    already uses to read a value another clip sent, under the name **`<lane>_<ControllerTrackName>`**
+    - the lane (`cc1`, `bend`, `at`, ...) plus the sending controller track's own name, so two
+    controller tracks can both use `cc1` without colliding. For a controller track named
+    `Controller2` sending its `cc1` lane:
+    - Csound: `kVal cawr "cc1_Controller2"`
+    - Pure Data: `[r $0-cawr-cc1_Controller2]`
+    - SuperCollider: `~cawr["cc1_Controller2"]`
+  - With no send configured (either list empty), that kind of data goes everywhere, as before: every
+    VST track and every engine.
 
 ### MIDI devices
 

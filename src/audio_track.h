@@ -282,15 +282,6 @@ inline float monoAt(const AudioData& d, size_t frame) {
     if (d.channels == 1) return p[0];
     return 0.5f * (p[0] + p[1]);
 }
-// a channel-aware read for the editor: chan 0 = the mono mix (same as monoAt), chan >= 1
-// that channel index (1-based). The editor edits / displays one channel at a time.
-inline float monoAtChan(const AudioData& d, size_t frame, int chan) {
-    const int ch = std::max(1, d.channels);
-    const float* p = d.samples.data() + frame * (size_t)ch;
-    if (ch == 1) return p[0];
-    if (chan <= 0 || chan > ch) return 0.5f * (p[0] + p[1]);   // mix
-    return p[(size_t)(chan - 1)];
-}
 // the same read on raw interleaved samples (the editor's STFT works on the editable buffer)
 inline float specChanAt(const float* samples, int channels, size_t frame, int chan) {
     const int ch = std::max(1, channels);
@@ -343,7 +334,6 @@ struct ViewCache {
     std::vector<uint32_t> spectroRgba;             // cached final colors (0 = below the range: skip)
 };
 
-inline void hashMix(long long& h, long long v) { h ^= v + 0x9e3779b97f4a7c15LL + (h << 6) + (h >> 2); }
 inline uint32_t spectroColor(float db, int cr, int cg, int cb);   // defined below (used by the view cache)
 
 // A light scan of a sample clip's CAW code for the PLAIN CONSTANTS of rate / gain / reverse

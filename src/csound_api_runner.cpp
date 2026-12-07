@@ -270,6 +270,11 @@ struct CsoundApiRunner::Impl {
         if (setOption) {
             if (userOptions.find("-M") == std::string::npos) setOption(cs, "-M0");
             if (userOptions.find("-Q") == std::string::npos) setOption(cs, "-Q0");
+            // a MIDI-triggered instrument also gets p4 = key and p5 = velocity (what a MIDI clip's score notes carry), so notnum / veloc and p4 / p5 agree
+            if (userOptions.find("--midi-key") == std::string::npos && userOptions.find("--midi-velocity") == std::string::npos) {
+                setOption(cs, "--midi-key=4");
+                setOption(cs, "--midi-velocity=5");
+            }
         }
         setMidiOutOpen(cs, &midiOutOpen);
         setMidiWrite(cs, &midiWrite);
@@ -316,6 +321,17 @@ struct CsoundApiRunner::Impl {
     std::map<std::string, void*> hubChans;
     std::atomic<std::uint64_t> hubSeen{0};
     unsigned hubResolveCountdown = 0;
+    std::set<std::string> hubLogged;     // one console line per name, the first time its channel resolves (diagnostic)
+    std::map<std::string, int> hubMissCount;   // consecutive failed lookups per name - warns once if a value never finds a channel
+    // The LAST value WE (the inbound "shared bus -> Csound clips" write below) put into each
+    // channel - lets the outbound "Csound clips -> shared bus" poll tell a genuine Csound-side
+    // change (a real caws/chnset write) from simply reading back its own last inbound write. A
+    // cawr-only channel (never caws-written in Csound, e.g. a controller track's CC lane) has
+    // NOTHING else that ever changes it, so without this it was echoed back every block
+    // unconditionally - racing a fast external source (a continuously-moving controller lane)
+    // and intermittently clobbering its fresh value with the stale one just read back, which
+    // looked like the automation "freezing, then jumping" instead of moving smoothly.
+    std::map<std::string, double> hubLastWritten;
     // CAW AUDIO BUSES: the cawbsend / cawbrecv names of this Run (set before start, read by the engine thread)
     std::vector<std::string> busSends, busRecvs;
     // Live VSTE state, all guarded by vstMutex and read once per render block.
@@ -426,7 +442,7 @@ struct CsoundApiRunner::Impl {
             vstTapClearRequested.store(false, std::memory_order_release);
             vsttaps::clear();
         }
-        { std::lock_guard<std::mutex> lock(hubMutex); hubChans.clear(); hubResolveCountdown = 0; }
+        { std::lock_guard<std::mutex> lock(hubMutex); hubChans.clear(); hubResolveCountdown = 0; hubLastWritten.clear(); hubLogged.clear(); hubMissCount.clear(); }
         void* cs = version == 6 ? create6(nullptr) : create7(nullptr, nullptr);
         if (!cs) { logs.push("[caw] Could not create the Csound API engine.\n"); code = -1; live = false; done = true; return; }
         createMessages(cs, 0);
@@ -939,13 +955,24 @@ struct CsoundApiRunner::Impl {
                             if (channelPtr(cs, &p, full.c_str(), 1 | 32) == 0 && p) hubChans[name] = p;
                         }
                     } else --hubResolveCountdown;
-                    {   // Csound clips (caws) -> shared bus
+                    {   // Csound clips (caws) -> shared bus. Only a value that DIFFERS from what we
+                        // ourselves last wrote into this channel (hubLastWritten) is a genuine
+                        // Csound-side change (a real caws/chnset write) worth pushing out - a
+                        // cawr-only channel never changes on its own, so without this check every
+                        // block re-sent its own last inbound delivery right back, racing (and
+                        // sometimes clobbering) a fast external source like a controller lane.
                         std::lock_guard<std::mutex> lock(hubMutex);
                         for (const auto& entry : hubChans) {
                             const double value = sampleBytes == 8
                                 ? *static_cast<const double*>(entry.second)
                                 : static_cast<double>(*static_cast<const float*>(entry.second));
-                            if (std::isfinite(value)) hub->send(entry.first, value);
+                            if (!std::isfinite(value)) continue;
+                            const auto lw = hubLastWritten.find(entry.first);
+                            if (lw != hubLastWritten.end()) {
+                                const double written = sampleBytes == 8 ? lw->second : (double)(float)lw->second;   // compare at the same precision the channel actually stores
+                                if (value == written) continue;   // just reading back our own last inbound write: not a new Csound-side change
+                            }
+                            hub->send(entry.first, value);
                         }
                     }
                     std::map<std::string,double> hubValues;
@@ -967,6 +994,14 @@ struct CsoundApiRunner::Impl {
                                 if (it != hubChans.end()) {
                                     if (sampleBytes == 8) *static_cast<double*>(it->second) = entry.second;
                                     else *static_cast<float*>(it->second) = static_cast<float>(entry.second);
+                                    hubLastWritten[entry.first] = entry.second;   // remember it: the next outbound poll must not mistake this for a new Csound-side change
+                                    if (hubLogged.insert(entry.first).second)   // diagnostic: once per name, the first time a value actually reaches a Csound channel
+                                        logs.push(("[caw] hub -> Csound: \"" + entry.first + "\" reached the \"caws/" + entry.first + "\" channel (read it with cawr \"" + entry.first + "\").\n").c_str());
+                                    hubMissCount.erase(entry.first);
+                                } else {
+                                    int& miss = hubMissCount[entry.first];
+                                    if (++miss == 50)   // diagnostic: a value kept arriving but never found a channel - no clip has (yet) compiled a matching cawr/chnget for this exact name
+                                        logs.push(("[caw] hub -> Csound: \"" + entry.first + "\" has no \"caws/" + entry.first + "\" channel yet - check a clip reads it with EXACTLY  cawr \"" + entry.first + "\"  and that clip has compiled (Run once, or it is on the timeline).\n").c_str());
                                 }
                             }
                         }
@@ -1121,7 +1156,7 @@ struct CsoundApiRunner::Impl {
             vstEa.sampleRing = nullptr;
             if (scRawSuppress) scRawSuppress->store(false, std::memory_order_release);
         }
-        { std::lock_guard<std::mutex> lock(hubMutex); hubChans.clear(); hubResolveCountdown = 0; }
+        { std::lock_guard<std::mutex> lock(hubMutex); hubChans.clear(); hubResolveCountdown = 0; hubLastWritten.clear(); hubLogged.clear(); hubMissCount.clear(); }
         vstInChMade.clear();
         pdPrepared.store(false,std::memory_order_release);
         if(pd && hostOutput && !offline)pd->shutdown();
@@ -1557,7 +1592,7 @@ void CsoundApiRunner::stop() {
     d->outputMonitorChannels = 0;
     d->workerMonitorSequence = 0;
     { std::lock_guard<std::mutex> lock(d->vstMutex); d->vstParamChans.clear(); d->vstTapChans.clear(); d->vstTapClearRequested.store(false); vsttaps::clear(); }
-    { std::lock_guard<std::mutex> lock(d->hubMutex); d->hubChans.clear(); d->hubResolveCountdown = 0; }
+    { std::lock_guard<std::mutex> lock(d->hubMutex); d->hubChans.clear(); d->hubResolveCountdown = 0; d->hubLastWritten.clear(); d->hubLogged.clear(); d->hubMissCount.clear(); }
     d->vstInChMade.clear();
 }
 bool CsoundApiRunner::active() const { return d->worker.joinable(); }
