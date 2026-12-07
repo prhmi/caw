@@ -1583,7 +1583,7 @@ void drawMainMenuBar() {
         ImGui::BeginGroup();
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + std::max(0.f, (aboutLogo - ImGui::GetTextLineHeightWithSpacing() * 3.f) * .5f));
         ImGui::TextColored(ImVec4(0.93f, 0.50f, 0.15f, 1.f), "CAW - Code Audio Workstation");
-        ImGui::TextDisabled("Version 0.0.57 beta");
+        ImGui::TextDisabled("Version 0.0.58 beta");
         ImGui::TextDisabled("Parham Izadyar  -  parhamizadyar.net");
         ImGui::EndGroup();
         ImGui::Spacing();

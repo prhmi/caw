@@ -655,9 +655,9 @@ static int keyToNote(ImGuiKey k) {
 void drawVirtualController() {
     using namespace vctl;
     drawGestureMap();
-    if (!open) { g_vctlKeys = false; gesture::captured().store(false); return; }
+    if (!vctl::open) { g_vctlKeys = false; gesture::captured().store(false); return; }
     ImGui::SetNextWindowSize(ImVec2(S(560), S(420)), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Virtual Controller###caw_vctl", &open, ImGuiWindowFlags_NoCollapse)) { g_vctlKeys = false; ImGui::End(); return; }
+    if (!ImGui::Begin("Virtual Controller###caw_vctl", &vctl::open, ImGuiWindowFlags_NoCollapse)) { g_vctlKeys = false; ImGui::End(); return; }
     const char* modes[] = {"MIDI notes", "ASCII keys", "MIDI + ASCII"};
     ImGui::SetNextItemWidth(S(150)); ImGui::Combo("Keyboard sends", &mode, modes, 3);
     if (ImGui::IsItemHovered()) helpTip("%s", "MIDI: the keys play notes (Z..M and Q..U rows). ASCII: every key goes to the engines as its character code (Csound sensekey, PD [r caw-key], SC ~cawkey) and can be recorded on a controller track.");

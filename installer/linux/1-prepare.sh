@@ -42,21 +42,31 @@ else
 fi
 
 step "Pure Data (libpd)"
-pd=""; [ -f "$HOME/.caw_libpd_path" ] && pd="$(head -1 "$HOME/.caw_libpd_path" | tr -d '\r' | sed 's/[[:space:]]*$//')"
-for c in "$deps/libpd/libpd.so" "$deps/libpd/source/libs/libpd.so" "$HOME/libpd/libs/libpd.so"; do
-  [ -f "$pd" ] && break; pd="$c"
+# NB: no "nm | grep -q" here - grep -q exits early, nm dies of SIGPIPE and pipefail turns that into a false "no".
+has_sym() { local out; out="$(nm -D --defined-only "$1" 2>/dev/null)"; grep -q "$2" <<<"$out"; }
+is_multi() { has_sym "$1" libpd_new_instance; }
+cands=()
+[ -f "$HOME/.caw_libpd_path" ] && cands+=("$(head -1 "$HOME/.caw_libpd_path" | tr -d '\r' | sed 's/[[:space:]]*$//')")
+cands+=("$deps/libpd/libpd.so" "$deps/libpd/source/libs/libpd.so" "$HOME/libpd/libs/libpd.so")
+pd=""; first=""
+for c in "${cands[@]}"; do
+  [ -f "$c" ] || continue
+  [ -z "$first" ] && first="$c"
+  if is_multi "$c"; then pd="$c"; break; fi     # prefer a MULTI=true build
 done
-if [ -f "$pd" ]; then
+if [ -n "$pd" ]; then
   mkdir -p "$stage/PureData"; cp -L "$pd" "$stage/PureData/libpd.so"
-  nm -D --defined-only "$stage/PureData/libpd.so" | grep -q libpd_new_instance || warn "this libpd is not MULTI=true - CAW refuses it"
-  ok "libpd from $pd"
+  ok "libpd (MULTI=true) from $pd"
+elif [ -n "$first" ]; then
+  mkdir -p "$stage/PureData"; cp -L "$first" "$stage/PureData/libpd.so"
+  warn "$first is not MULTI=true - CAW refuses it. Run tools/unix/build-libpd.sh, then run this again."
 else warn "libpd not found. Run tools/unix/build-libpd.sh first."; fi
 
 step "SuperCollider (CAW's runtime)"
 sc="$deps/supercollider/runtime-x64/SuperCollider"
 if [ -x "$sc/sclang" ] && [ -f "$sc/libscsynth.so" ]; then
   cp -a "$sc" "$stage/SuperCollider"
-  nm -D --defined-only "$stage/SuperCollider/libscsynth.so" | grep -q caw_sc_world_process_ex || warn "libscsynth has no CAW driver - rebuild with tools/unix/build-supercollider.sh"
+  has_sym "$stage/SuperCollider/libscsynth.so" caw_sc_world_process_ex || warn "libscsynth has no CAW driver - rebuild with tools/unix/build-supercollider.sh"
   ok "SuperCollider ($(size "$stage/SuperCollider"))"
 else warn "SuperCollider runtime not found in $sc. Run tools/unix/build-supercollider.sh first."; fi
 

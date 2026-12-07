@@ -8,7 +8,7 @@
 
 #define AppName      "CAW"
 #define AppFullName  "CAW - Code Audio Workstation"
-#define AppVersion   "beta 0.0.57"
+#define AppVersion   "beta 0.0.58"
 #define AppPublisher "Parham Izadyar"
 #define AppExe       "caw.exe"
 
